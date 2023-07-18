@@ -2739,6 +2739,12 @@ static void ast_rtp_ice_start_media(pj_ice_sess *ice, pj_status_t status)
 		return;
 	}
 
+	if (ast_rtp_instance_get_prop(instance, AST_RTP_PROPERTY_DISABLE_STRICT_RTP)) {
+		ast_verb(4, "%p -- RTP learning disabled after ICE completion\n", rtp);
+		ao2_unlock(instance);
+		return;
+	}
+
 	ast_verb(4, "%p -- Strict RTP learning after ICE completion\n", rtp);
 	rtp_learning_start(rtp);
 	ao2_unlock(instance);
@@ -8645,6 +8651,8 @@ static struct ast_frame *ast_rtp_read(struct ast_rtp_instance *instance, int rtc
 			ast_test_suite_event_notify("STRICT_RTP_LEARN", "Source: %s",
 				ast_sockaddr_stringify(&rtp->strict_rtp_address));
 			rtp->strict_rtp_state = STRICT_RTP_CLOSED;
+		} else if (ast_rtp_instance_get_prop(instance, AST_RTP_PROPERTY_DISABLE_STRICT_RTP)) {
+			ast_debug(4, "Strict RTP is disabled, ignoring...\n");
 		} else {
 			struct ast_sockaddr target_address;
 
@@ -8746,7 +8754,7 @@ static struct ast_frame *ast_rtp_read(struct ast_rtp_instance *instance, int rtc
 	}
 
 	/* If symmetric RTP is enabled see if the remote side is not what we expected and change where we are sending audio */
-	if (ast_rtp_instance_get_prop(instance, AST_RTP_PROPERTY_NAT)) {
+	if (ast_rtp_instance_get_prop(instance, AST_RTP_PROPERTY_NAT) && !ast_rtp_instance_get_prop(instance, AST_RTP_PROPERTY_DISABLE_SYMMETRIC_RTP)) {
 		struct ast_sockaddr target_address;
 
 		/*
@@ -8769,6 +8777,10 @@ static struct ast_frame *ast_rtp_read(struct ast_rtp_instance *instance, int rtc
 				ast_debug(0, "(%p) RTP NAT: Got audio from other end. Now sending to address %s\n",
 					instance, ast_sockaddr_stringify(&remote_address));
 		}
+	} else if (ast_sockaddr_cmp(&remote_address, &addr)) {
+		ast_debug(4, "Remote address not what we expected (NAT: %d, symmetric RTP: %s)\n",
+			ast_rtp_instance_get_prop(instance, AST_RTP_PROPERTY_NAT),
+			ast_rtp_instance_get_prop(instance, AST_RTP_PROPERTY_DISABLE_SYMMETRIC_RTP) ? "disabled" : "enabled");
 	}
 
 	/* Pull out the various other fields we will need */

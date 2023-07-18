@@ -474,6 +474,34 @@
 								</enum>
 							</enumlist>
 						</enum>
+						<enum name="strict_rtp">
+							<para>R/W Whether or not strict RTP learning is enabled for this channel's RTP session.</para>
+							<enumlist>
+								<enum name="1">
+									<para>Strict RTP learning is enabled (default).</para>
+								</enum>
+								<enum name="0">
+									<para>Strict RTP learning is disabled.</para>
+									<para>Disabling strict RTP can be helpful in cases where Asterisk
+									should only use the address from re-INVITEs and RTP learning can result
+									in media going to the wrong address.</para>
+								</enum>
+							</enumlist>
+						</enum>
+						<enum name="symmetric_rtp">
+							<para>R/W Whether or not symmetric RTP learning is enabled for this channel's RTP session.</para>
+							<enumlist>
+								<enum name="1">
+									<para>Symmetric RTP learning is enabled (default).</para>
+								</enum>
+								<enum name="0">
+									<para>Symmetric RTP learning is disabled.</para>
+									<para>Disabling symmetric RTP can be helpful in cases where Asterisk
+									should only use the address from re-INVITEs and RTP learning can result
+									in media going to the wrong address.</para>
+								</enum>
+							</enumlist>
+						</enum>
 					</enumlist>
 				</parameter>
 				<parameter name="media_type" required="false">
