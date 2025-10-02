@@ -158,6 +158,7 @@ static void local_optimization_started_cb(struct ast_unreal_pvt *base, struct as
 		enum ast_unreal_channel_indicator dest, unsigned int id);
 static void local_optimization_finished_cb(struct ast_unreal_pvt *base, int success, unsigned int id);
 static int local_setoption(struct ast_channel *chan, int option, void *data, int datalen);
+static int local_func_write(struct ast_channel *chan, const char *function, char *data, const char *value);
 
 static struct ast_manager_event_blob *local_message_to_ami(struct stasis_message *msg);
 
@@ -203,6 +204,7 @@ static struct ast_channel_tech local_tech = {
 	.devicestate = local_devicestate,
 	.queryoption = ast_unreal_queryoption,
 	.setoption = local_setoption,
+	.func_channel_write = local_func_write,
 };
 
 /*! What to do with the ;2 channel when ast_call() happens. */
@@ -1187,7 +1189,7 @@ int ast_local_init(void)
 	return 0;
 }
 
-int local_setoption(struct ast_channel *ast, int option, void *data, int datalen)
+static int local_setoption(struct ast_channel *ast, int option, void *data, int datalen)
 {
 	switch (option) {
 	case AST_OPTION_SECURE_SIGNALING:
@@ -1195,5 +1197,67 @@ int local_setoption(struct ast_channel *ast, int option, void *data, int datalen
 			return 0; /* local calls (like forwardings) are secure always */
 	default:
 			return ast_unreal_setoption(ast, option, data, datalen);
+	}
+}
+
+static int local_func_write(struct ast_channel *chan, const char *function, char *data, const char *value)
+{
+	if (!strcasecmp(data, "audionativeformat")) {
+		struct ast_format *fmt;
+		struct ast_format_cap *cap;
+
+		/* Changing the native formats is something that is legitimate for Local channels
+		 * but doesn't make sense (and is unsafe) for other technologies,
+		 * so the write handler for this property is only implemented here, not in func_channel.
+		 *
+		 * The ability to arbitrarily change the native format is only acceptable
+		 * for Local channels, since Asterisk has full control of them and
+		 * they are internal.
+		 *
+		 * Practically speaking, there is not much reason to attempt this operation
+		 * on non-Local channels. */
+		ast_channel_lock(chan);
+		if (!ast_channel_tech(chan)) {
+			ast_channel_unlock(chan);
+			return -1;
+		}
+
+		cap = ast_format_cap_alloc(AST_FORMAT_CAP_FLAG_DEFAULT);
+		if (!cap) {
+			ast_channel_unlock(chan);
+			ast_log(LOG_ERROR, "Failed to alloc capabilities\n");
+			return -1;
+		}
+		ast_format_cap_update_by_allow_disallow(cap, value, 1);
+		fmt = ast_format_cap_get_format(cap, 0);
+		if (!fmt) {
+			ast_channel_unlock(chan);
+			ao2_ref(cap, -1);
+			ast_log(LOG_ERROR, "No format for capabilities '%s'\n", value);
+			return -1;
+		}
+
+		/*
+		 * We need to carefully pick the right combination of audio formats to change:
+		 *
+		 * nativeformats only -> works
+		 * nativeformats + read/write -> works
+		 * nativeformats + rawread/rawwrite -> works
+		 * nativeformats + read/write + rawread/rawwrite -> fails
+		 * rawread/rawwrite -> fails
+		 * read/write -> fails
+		 *
+		 */
+
+		ast_channel_nativeformats_set(chan, cap);
+		ast_channel_set_rawreadformat(chan, fmt);
+		ast_channel_set_rawwriteformat(chan, fmt);
+		ast_channel_unlock(chan);
+
+		ao2_ref(fmt, -1);
+		ao2_ref(cap, -1);
+		return 0;
+	} else {
+		return -1;
 	}
 }
