@@ -33,6 +33,8 @@
 #ifndef __AST_MESSAGE_H__
 #define __AST_MESSAGE_H__
 
+#include "asterisk/frame.h"
+
 #if defined(__cplusplus) || defined(c_plusplus)
 extern "C" {
 #endif
@@ -456,6 +458,8 @@ enum ast_msg_data_attribute_type {
 	AST_MSG_DATA_ATTR_FROM,
 	AST_MSG_DATA_ATTR_CONTENT_TYPE,
 	AST_MSG_DATA_ATTR_BODY,
+	AST_MSG_DATA_ATTR_REQUEST_ID,
+	AST_MSG_DATA_ATTR_REQUESTER,
 	__AST_MSG_DATA_ATTR_LAST,
 };
 
@@ -543,6 +547,66 @@ enum ast_msg_data_source_type ast_msg_data_get_source_type(struct ast_msg_data *
  */
 const char *ast_msg_data_get_attribute(struct ast_msg_data *msg,
 	enum ast_msg_data_attribute_type attribute_type);
+
+/*!
+ * \brief Build an AST_CONTROL_MESSAGE payload from a JSON blob.
+ *
+ * Use this for STATUS payloads, where the fields vary.
+ * For a REQUEST, use ast_msg_data_to_control_payload().
+ *
+ * A STATUS blob must contain "request_id", "status" and "requester". The
+ * "requester" key is the uniqueid of the channel that should receive the
+ * status. It is removed before the ChannelMessageDeliveryStatus event is
+ * published. All other keys become fields of that event.
+ * \since 20.23.0
+ * \since 22.13.0
+ * \since 23.7.0
+ * \since 24.1.0
+ *
+ * \param blob The JSON body to serialize.
+ * \param kind The kind of control message this payload carries.
+ *
+ * \retval non-NULL The payload, free with ast_free().
+ * \retval NULL Allocation or serialization failed.
+ */
+struct ast_control_message_payload *ast_json_to_control_payload(
+	struct ast_json *blob, enum ast_control_message_kind kind);
+
+/*!
+ * \brief Build an AST_CONTROL_MESSAGE payload from an ast_msg_data.
+ *
+ * Use this for a REQUEST payload.
+ * \since 20.23.0
+ * \since 22.13.0
+ * \since 23.7.0
+ * \since 24.1.0
+ *
+ * \param msg The message to serialize.
+ * \param kind The kind of control message this payload carries.
+ *
+ * \retval non-NULL The payload, free with ast_free().
+ * \retval NULL Allocation or serialization failed.
+ */
+struct ast_control_message_payload *ast_msg_data_to_control_payload(
+	struct ast_msg_data *msg, enum ast_control_message_kind kind);
+
+/*!
+ * \brief Rebuild an ast_msg_data from an AST_CONTROL_MESSAGE payload.
+ *
+ * Only a REQUEST payload carries a message.
+ * \since 20.23.0
+ * \since 22.13.0
+ * \since 23.7.0
+ * \since 24.1.0
+ *
+ * \param payload The payload from an AST_CONTROL_MESSAGE frame.
+ * \param datalen The frame data length.
+ *
+ * \retval non-NULL The message, free with ast_free().
+ * \retval NULL The payload is malformed or allocation failed.
+ */
+struct ast_msg_data *ast_msg_data_from_control_payload(
+	const struct ast_control_message_payload *payload, size_t datalen);
 
 /*!
  * \brief Queue an AST_FRAME_TEXT_DATA frame containing an ast_msg_data structure

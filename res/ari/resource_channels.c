@@ -29,11 +29,13 @@
 
 #include "asterisk.h"
 
+#include "asterisk/channel.h"
 #include "asterisk/file.h"
 #include "asterisk/pbx.h"
 #include "asterisk/bridge.h"
 #include "asterisk/callerid.h"
 #include "asterisk/stasis_app.h"
+#include "asterisk/stasis_app_impl.h"
 #include "asterisk/stasis_app_playback.h"
 #include "asterisk/stasis_app_recording.h"
 #include "asterisk/stasis_app_snoop.h"
@@ -42,7 +44,9 @@
 #include "asterisk/format_cache.h"
 #include "asterisk/core_local.h"
 #include "asterisk/dial.h"
+#include "asterisk/json.h"
 #include "asterisk/max_forwards.h"
+#include "asterisk/message.h"
 #include "asterisk/rtp_engine.h"
 #include "asterisk/websocket_client.h"
 #include "resource_channels.h"
@@ -176,6 +180,135 @@ static struct stasis_app_control *find_control(
 
 	ao2_ref(control, +1);
 	return control;
+}
+
+/*!
+ * \internal
+ * \brief Queue an "unsupported" delivery status for a message
+ *
+ * Used when the channel driver cannot send the in-dialog MESSAGE. The status
+ * travels the same way a real one does, as an AST_CONTROL_MESSAGE STATUS frame.
+ * Nothing was sent, so it carries only the request id and the status.
+ *
+ * \param chan The channel the message was sent on
+ * \param msg The message that could not be sent
+ */
+static void queue_unsupported_status(struct ast_channel *chan, struct ast_msg_data *msg)
+{
+	struct ast_control_message_payload *payload;
+	struct ast_json *blob;
+
+	blob = ast_json_pack("{s: s, s: s, s: s}",
+		"request_id", ast_msg_data_get_attribute(msg, AST_MSG_DATA_ATTR_REQUEST_ID),
+		"requester", ast_msg_data_get_attribute(msg, AST_MSG_DATA_ATTR_REQUESTER),
+		"status", "unsupported");
+	if (!blob) {
+		return;
+	}
+
+	payload = ast_json_to_control_payload(blob, AST_CONTROL_MESSAGE_STATUS);
+	ast_json_unref(blob);
+	if (!payload) {
+		return;
+	}
+
+	if (ast_queue_control_data(chan, AST_CONTROL_MESSAGE, payload,
+		sizeof(*payload) + payload->json_len)) {
+		ast_log(LOG_WARNING, "Failed to queue an unsupported MESSAGE status on '%s'\n",
+			ast_channel_name(chan));
+	}
+	ast_free(payload);
+}
+
+static int app_control_send_message(struct stasis_app_control *control,
+	struct ast_channel *chan, void *data)
+{
+	struct ast_control_message_payload *payload;
+	struct ast_msg_data *msg = data;
+	int res;
+
+	payload = ast_msg_data_to_control_payload(msg, AST_CONTROL_MESSAGE_REQUEST);
+	if (!payload) {
+		return -1;
+	}
+
+	res = ast_indicate_data(chan, AST_CONTROL_MESSAGE, payload,
+		sizeof(*payload) + payload->json_len);
+	ast_free(payload);
+
+	if (res) {
+		/* Report the failure as an unsupported status event, not as a 500. */
+		queue_unsupported_status(chan, msg);
+		res = 0;
+	}
+
+	return res;
+}
+
+static void send_message_on_channel(struct stasis_app_control *control,
+	struct ast_channel_snapshot *snapshot, const char *to, const char *from,
+	const char *body, const char *content_type, const char *request_id,
+	struct ast_ari_response *response)
+{
+	struct ast_msg_data *msg = NULL;
+	struct ast_msg_data_attribute attrs[6];
+	size_t attr_count = 0;
+	const char *body_value = body;
+	const char *content_type_value = content_type;
+
+	if (ast_strlen_zero(body_value)) {
+		ast_ari_response_error(response, 400, "Bad Request",
+			"Required parameter 'body' not provided");
+		return;
+	}
+
+	if (!ast_strlen_zero(to)) {
+		attrs[attr_count].type = AST_MSG_DATA_ATTR_TO;
+		attrs[attr_count].value = (char *) to;
+		attr_count++;
+	}
+	if (!ast_strlen_zero(from)) {
+		attrs[attr_count].type = AST_MSG_DATA_ATTR_FROM;
+		attrs[attr_count].value = (char *) from;
+		attr_count++;
+	}
+	if (!ast_strlen_zero(content_type_value)) {
+		attrs[attr_count].type = AST_MSG_DATA_ATTR_CONTENT_TYPE;
+		attrs[attr_count].value = (char *) content_type_value;
+		attr_count++;
+	}
+	if (!ast_strlen_zero(body_value)) {
+		attrs[attr_count].type = AST_MSG_DATA_ATTR_BODY;
+		attrs[attr_count].value = (char *) body_value;
+		attr_count++;
+	}
+	attrs[attr_count].type = AST_MSG_DATA_ATTR_REQUEST_ID;
+	attrs[attr_count].value = (char *) request_id;
+	attr_count++;
+
+	/*
+	 * Name the channel the message is sent on. The status frame for this
+	 * message carries the same id, so it can be matched back to that channel.
+	 */
+	attrs[attr_count].type = AST_MSG_DATA_ATTR_REQUESTER;
+	attrs[attr_count].value = (char *) snapshot->base->uniqueid;
+	attr_count++;
+
+	msg = ast_msg_data_alloc(AST_MSG_DATA_SOURCE_TYPE_IN_DIALOG, attrs, attr_count);
+	if (!msg) {
+		ast_ari_response_alloc_failed(response);
+		return;
+	}
+
+	/* This synchronous wait is bounded: the callback only submits to the channel
+	 * driver and does not wait for SIP delivery. */
+	if (stasis_app_send_command(control, app_control_send_message, msg, ast_free_ptr)) {
+		ast_ari_response_error(response, 500, "Internal Server Error",
+			"Unable to send MESSAGE on channel");
+		return;
+	}
+
+	ast_ari_response_accepted(response);
 }
 
 void ast_ari_channels_continue_in_dialplan(
@@ -419,6 +552,40 @@ void ast_ari_channels_progress(struct ast_variable *headers,
 	stasis_app_control_progress(control);
 
 	ast_ari_response_no_content(response);
+}
+
+void ast_ari_channels_send_message(struct ast_variable *headers,
+	struct ast_ari_channels_send_message_args *args,
+	struct ast_ari_response *response)
+{
+	RAII_VAR(struct stasis_app_control *, control, NULL, ao2_cleanup);
+	RAII_VAR(struct ast_channel_snapshot *, snapshot, NULL, ao2_cleanup);
+
+	ast_assert(response != NULL);
+
+	if (ast_strlen_zero(args->request_id)) {
+		ast_ari_response_error(response, 400, "Bad Request",
+			"Request ID must be specified");
+		return;
+	}
+
+	control = find_control(response, args->channel_id);
+	if (control == NULL) {
+		return;
+	}
+
+	if (channel_state_invalid(control, response)) {
+		return;
+	}
+
+	snapshot = stasis_app_control_get_snapshot(control);
+	if (!snapshot) {
+		ast_ari_response_error(response, 404, "Not Found", "Channel not found");
+		return;
+	}
+
+	send_message_on_channel(control, snapshot, args->to, args->from, args->body,
+		args->content_type, args->request_id, response);
 }
 
 void ast_ari_channels_mute(struct ast_variable *headers,

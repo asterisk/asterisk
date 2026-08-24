@@ -308,6 +308,9 @@ static void print_frame(struct ast_frame *frame)
 		case AST_CONTROL_TRANSFER:
 			ast_verbose("SubClass: TRANSFER\n");
 			break;
+		case AST_CONTROL_MESSAGE:
+			ast_verbose("SubClass: MESSAGE\n");
+			break;
 		case AST_CONTROL_CONNECTED_LINE:
 			ast_verbose("SubClass: CONNECTED LINE\n");
 			break;

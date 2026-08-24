@@ -75,6 +75,7 @@
 #include "asterisk/max_forwards.h"
 #include "asterisk/stream.h"
 #include "asterisk/message.h"
+#include "asterisk/utf8.h"
 #include "asterisk/rtp_engine.h"
 
 #include "channelstorage.h"
@@ -1094,6 +1095,15 @@ static int __ast_queue_frame(struct ast_channel *chan, struct ast_frame *fin, in
 			}
 			ast_channel_unlock(chan);
 			return -1;
+		}
+
+		if (head && (f->frametype == AST_FRAME_TEXT
+			|| f->frametype == AST_FRAME_TEXT_DATA)) {
+			/*
+			 * Head queueing is used to put back frames that were already read.
+			 * Flag it to avoid a second ChannelMessageReceived.
+			 */
+			ast_set_flag(f, AST_FRFLAG_REQUEUED);
 		}
 
 		AST_LIST_INSERT_TAIL(&frames, f, frame_list);
@@ -3426,6 +3436,100 @@ static void send_wink_event(struct ast_channel *chan)
 	ast_channel_publish_blob(chan, ast_channel_wink_type(), NULL);
 }
 
+static void send_message_received_event(struct ast_channel *chan, struct ast_frame *f)
+{
+	RAII_VAR(struct ast_json *, blob, NULL, ast_json_unref);
+	RAII_VAR(char *, text, NULL, ast_free);
+	const char *body;
+	const char *content_type = "";
+	const char *from = "";
+	const char *to = "";
+
+	if (f->frametype == AST_FRAME_TEXT_DATA) {
+		struct ast_msg_data *msg = f->data.ptr;
+
+		if (!msg) {
+			return;
+		}
+		body = ast_msg_data_get_attribute(msg, AST_MSG_DATA_ATTR_BODY);
+		content_type = ast_msg_data_get_attribute(msg, AST_MSG_DATA_ATTR_CONTENT_TYPE);
+		from = ast_msg_data_get_attribute(msg, AST_MSG_DATA_ATTR_FROM);
+		to = ast_msg_data_get_attribute(msg, AST_MSG_DATA_ATTR_TO);
+	} else {
+		size_t len = f->data.ptr ? strnlen(f->data.ptr, f->datalen) : 0;
+
+		if (!len) {
+			return;
+		}
+		text = ast_strndup(f->data.ptr, len);
+		if (!text) {
+			return;
+		}
+		body = text;
+	}
+
+	if (!ast_utf8_is_valid(body)) {
+		ast_log(LOG_NOTICE, "No ChannelMessageReceived on %s, not valid UTF-8\n",
+			ast_channel_name(chan));
+		return;
+	}
+
+	blob = ast_json_pack("{ s: s }", "body", body);
+	if (!blob) {
+		return;
+	}
+	if (!ast_strlen_zero(content_type)) {
+		ast_json_object_set(blob, "content_type", ast_json_string_create(content_type));
+	}
+	if (!ast_strlen_zero(from)) {
+		ast_json_object_set(blob, "from", ast_json_string_create(from));
+	}
+	if (!ast_strlen_zero(to)) {
+		ast_json_object_set(blob, "to", ast_json_string_create(to));
+	}
+
+	ast_channel_publish_blob(chan, ast_channel_message_received_type(), blob);
+}
+
+/*!
+ * \internal
+ * \brief Publish a message delivery status if this channel asked for it
+ *
+ * \retval 1 The status was published. The caller drops the frame.
+ * \retval 0 Not a status for this channel. The frame goes on unchanged.
+ */
+static int send_message_delivery_status_event(struct ast_channel *chan, struct ast_frame *f)
+{
+	const struct ast_control_message_payload *payload = f->data.ptr;
+	struct ast_json *blob;
+	const char *requester;
+
+	if (f->datalen < sizeof(*payload)
+		|| payload->kind != AST_CONTROL_MESSAGE_STATUS
+		|| f->datalen - sizeof(*payload) < payload->json_len) {
+		return 0;
+	}
+
+	blob = ast_json_load_buf(payload->json, payload->json_len, NULL);
+	if (!blob) {
+		return 0;
+	}
+
+	requester = ast_json_string_get(ast_json_object_get(blob, "requester"));
+	if (ast_strlen_zero(requester) || strcmp(requester, ast_channel_uniqueid(chan))) {
+		ast_json_unref(blob);
+		return 0;
+	}
+
+	/* Routing only, not part of the event. */
+	ast_json_object_del(blob, "requester");
+
+	ast_channel_publish_blob(chan, ast_channel_message_delivery_status_type(), blob);
+	ast_json_unref(blob);
+
+	return 1;
+}
+
 static void ast_read_generator_actions(struct ast_channel *chan, struct ast_frame *f)
 {
 	struct ast_generator *generator;
@@ -3880,7 +3984,18 @@ static struct ast_frame *__ast_read(struct ast_channel *chan, int dropaudio, int
 				send_flash_event(chan);
 			} else if (f->subclass.integer == AST_CONTROL_WINK) {
 				send_wink_event(chan);
+			} else if (f->subclass.integer == AST_CONTROL_MESSAGE
+				&& send_message_delivery_status_event(chan, f)) {
+				ast_frfree(f);
+				f = &ast_null_frame;
 			}
+			break;
+		case AST_FRAME_TEXT:
+		case AST_FRAME_TEXT_DATA:
+			if (!ast_test_flag(f, AST_FRFLAG_REQUEUED)) {
+				send_message_received_event(chan, f);
+			}
+			ast_clear_flag(f, AST_FRFLAG_REQUEUED);
 			break;
 		case AST_FRAME_DTMF_END:
 			send_dtmf_end_event(chan, DTMF_RECEIVED, f->subclass.integer, f->len);
@@ -4360,6 +4475,9 @@ static int attribute_const is_visible_indication(enum ast_control_frame_type con
 	case AST_CONTROL_UNHOLD:
 		/* This is a special case.  You stop hearing this. */
 		break;
+	case AST_CONTROL_MESSAGE:
+		/* Message signaling is not audible or visible to a listener. */
+		break;
 	}
 
 	return 0;
@@ -4583,6 +4701,9 @@ static int indicate_data_internal(struct ast_channel *chan, int _condition, cons
 		 * so just return right now. in addition, we want to return
 		 * whatever value the channel driver returned, in case it
 		 * has some meaning.*/
+		return res;
+	case AST_CONTROL_MESSAGE:
+		/* Return the driver's failure, so an unhandled request is not reported as success. */
 		return res;
 	case AST_CONTROL_RINGING:
 		ts = ast_get_indication_tone(ast_channel_zone(chan), "ring");

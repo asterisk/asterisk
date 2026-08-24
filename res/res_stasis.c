@@ -55,6 +55,7 @@
 
 #include "asterisk/astobj2.h"
 #include "asterisk/callerid.h"
+#include "asterisk/message.h"
 #include "asterisk/module.h"
 #include "asterisk/stasis_app_impl.h"
 #include "asterisk/stasis_channels.h"
@@ -1392,6 +1393,54 @@ static void remove_stasis_end_published(struct ast_channel *chan)
 	ast_channel_unlock(chan);
 }
 
+/*!
+ * \internal
+ * \brief Answer a MESSAGE REQUEST read by the Stasis loop
+ *
+ * A request read here goes nowhere. The channel is not in a bridge, and the
+ * driver never sees a frame that was read. Reply with an "unsupported" STATUS.
+ * On a Local channel it reaches the half that asked.
+ */
+static void message_request_unsupported(struct ast_channel *chan,
+	const struct ast_frame *f)
+{
+	const struct ast_control_message_payload *request = f->data.ptr;
+	struct ast_control_message_payload *status;
+	struct ast_json *root;
+	struct ast_json *blob;
+
+	/* A STATUS shares this frame type. Only answer a REQUEST. */
+	if (f->datalen < sizeof(*request)
+		|| f->datalen - sizeof(*request) < request->json_len
+		|| request->kind != AST_CONTROL_MESSAGE_REQUEST) {
+		return;
+	}
+
+	root = ast_json_load_buf(request->json, request->json_len, NULL);
+	if (!root) {
+		return;
+	}
+
+	blob = ast_json_pack("{s: s, s: s, s: s}",
+		"request_id", ast_json_string_get(ast_json_object_get(root, "request_id")),
+		"requester", ast_json_string_get(ast_json_object_get(root, "requester")),
+		"status", "unsupported");
+	ast_json_unref(root);
+	if (!blob) {
+		return;
+	}
+
+	status = ast_json_to_control_payload(blob, AST_CONTROL_MESSAGE_STATUS);
+	ast_json_unref(blob);
+	if (!status) {
+		return;
+	}
+
+	ast_indicate_data(chan, AST_CONTROL_MESSAGE, status,
+		sizeof(*status) + status->json_len);
+	ast_free(status);
+}
+
 /*! \brief Stasis dialplan application callback */
 int stasis_app_exec(struct ast_channel *chan, const char *app_name, int argc,
 		    char *argv[])
@@ -1654,6 +1703,9 @@ int stasis_app_exec(struct ast_channel *chan, const char *app_name, int argc,
 					ast_channel_uniqueid(chan));
 				control_mark_done(control);
 				break;
+			}
+			if (f->subclass.integer == AST_CONTROL_MESSAGE) {
+				message_request_unsupported(chan, f);
 			}
 		}
 	}
