@@ -426,8 +426,9 @@ static int app_exec(struct ast_channel *chan, const char *data)
 
 #define MAX_EIVR_APPLICATION_ARGS 32
 
+	/* One more slot than arguments, for the NULL that ends the list given to execv() */
 	AST_DECLARE_APP_ARGS(application_args,
-		AST_APP_ARG(cmd)[MAX_EIVR_APPLICATION_ARGS];
+		AST_APP_ARG(cmd)[MAX_EIVR_APPLICATION_ARGS + 1];
 	);
 
 	u->abort_current_sound = 0;
@@ -455,7 +456,8 @@ static int app_exec(struct ast_channel *chan, const char *data)
 		}
 	}
 
-	AST_STANDARD_APP_ARGS(application_args, eivr_args.application);
+	application_args.argc = ast_app_separate_args(eivr_args.application, ',',
+		application_args.argv, MAX_EIVR_APPLICATION_ARGS);
 	app_args = application_args.argv;
 
 	/* Put the application + the arguments in a , delimited list */
@@ -551,7 +553,16 @@ static int app_exec(struct ast_channel *chan, const char *data)
 			goto exit;
 		}
 
-		pid = ast_safe_fork(0);
+		{
+			/* As the fork() code below: the pipes on fds 0-2, the rest closed */
+			int fds[] = { child_stdin[0], child_stdout[1], child_stderr[1] };
+
+			pid = ast_safe_spawn(app_args[0], app_args, NULL, fds, ARRAY_LEN(fds), NULL,
+				AST_SPAWN_PRIO_IF_HIGH);
+		}
+		if (pid < 0) {
+			pid = ast_safe_fork(0);
+		}
 		if (pid < 0) {
 			ast_log(LOG_ERROR, "Failed to fork(): %s\n", strerror(errno));
 			goto exit;

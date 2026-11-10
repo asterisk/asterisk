@@ -2323,6 +2323,43 @@ static enum agi_result launch_ha_netscript(char *agiurl, char *argv[], int *fds)
 	return AGI_RESULT_FAILURE;
 }
 
+/*!
+ * \internal
+ * \brief Start an AGI script with ast_safe_spawn() (asterisk.conf use_posix_spawn)
+ *
+ * Set up as the fork() code in launch_script() does it: the AST_* environment
+ * variables, normal priority, stdin and stdout to the pipes, for EAGI the
+ * audio pipe on fd 3 (otherwise fd 3 is closed), the other descriptors above
+ * stderr closed.
+ *
+ * \param audio The audio pipe for EAGI, -1 for AGI
+ *
+ * \return pid of the script, after ast_replace_sigchld()
+ * \retval -1 not started: use the fork() code
+ */
+static pid_t launch_script_posix(char *script, char *argv[], int in, int out, int audio)
+{
+	const char *const env[] = {
+		"AST_CONFIG_DIR", ast_config_AST_CONFIG_DIR,
+		"AST_CONFIG_FILE", ast_config_AST_CONFIG_FILE,
+		"AST_MODULE_DIR", ast_config_AST_MODULE_DIR,
+		"AST_SPOOL_DIR", ast_config_AST_SPOOL_DIR,
+		"AST_MONITOR_DIR", ast_config_AST_MONITOR_DIR,
+		"AST_VAR_DIR", ast_config_AST_VAR_DIR,
+		"AST_DATA_DIR", ast_config_AST_DATA_DIR,
+		"AST_LOG_DIR", ast_config_AST_LOG_DIR,
+		"AST_AGI_DIR", ast_config_AST_AGI_DIR,
+		"AST_KEY_DIR", ast_config_AST_KEY_DIR,
+		"AST_RUN_DIR", ast_config_AST_RUN_DIR,
+		NULL
+	};
+	int fds[] = { in, out, -1, audio };
+
+	/* Without EAGI only fds 0-2 are kept, which closes fd 3 as well */
+	return ast_safe_spawn(script, argv, env, fds, audio < 0 ? 3 : 4, NULL,
+		AST_SPAWN_STOP_REAPER | AST_SPAWN_PRIO_ALWAYS);
+}
+
 static enum agi_result launch_script(struct ast_channel *chan, char *script, int argc, char *argv[], int *fds, int *efd, int *opid, int *safe_fork_called)
 {
 	char tmp[256];
@@ -2388,7 +2425,11 @@ static enum agi_result launch_script(struct ast_channel *chan, char *script, int
 
 	*safe_fork_called = 1;
 
-	if ((pid = ast_safe_fork(1)) < 0) {
+	pid = launch_script_posix(script, argv, fromast[0], toast[1], efd ? audio[0] : -1);
+	if (pid < 0) {
+		pid = ast_safe_fork(1);
+	}
+	if (pid < 0) {
 		ast_log(LOG_WARNING, "Failed to fork(): %s\n", strerror(errno));
 		return AGI_RESULT_FAILURE;
 	}
@@ -4670,8 +4711,9 @@ static int agi_exec_full(struct ast_channel *chan, const char *data, int enhance
 	char *buf;
 	int fds[2], efd = -1, pid = -1;
 	int safe_fork_called = 0;
+	/* One more slot than arguments, for the NULL that ends the list */
 	AST_DECLARE_APP_ARGS(args,
-		AST_APP_ARG(arg)[MAX_ARGS];
+		AST_APP_ARG(arg)[MAX_ARGS + 1];
 	);
 	AGI agi;
 
@@ -4683,7 +4725,7 @@ static int agi_exec_full(struct ast_channel *chan, const char *data, int enhance
 		ast_debug(3, "Hungup channel detected, running agi in dead mode.\n");
 	memset(&agi, 0, sizeof(agi));
 	buf = ast_strdupa(data);
-	AST_STANDARD_APP_ARGS(args, buf);
+	args.argc = ast_app_separate_args(buf, ',', args.argv, MAX_ARGS);
 	args.arg[args.argc] = NULL;
 #if 0
 	 /* Answer if need be */
