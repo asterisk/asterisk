@@ -1708,6 +1708,30 @@ static void apply_option(struct ast_vm_user *vmu, const char *var, const char *v
 	}
 }
 
+/*!
+ * \internal
+ * \brief Start the password check with ast_safe_spawn() (asterisk.conf use_posix_spawn)
+ *
+ * The same arguments as the fork() code in vm_check_password_shell(), stdout
+ * to fd, stderr and the descriptors above it closed.
+ *
+ * \return pid of the check
+ * \retval -1 not started: use the fork() code
+ */
+static pid_t vm_check_password_shell_posix(char *command, int fd)
+{
+	AST_DECLARE_APP_ARGS(arg,
+		AST_APP_ARG(v)[21];
+	);
+	char *mycmd = ast_strdupa(command);
+	int fds[] = { -1, fd };
+
+	/* At most 20 arguments, so that v[20] stays NULL and ends the list */
+	arg.argc = ast_app_separate_args(mycmd, ' ', arg.v, ARRAY_LEN(arg.v) - 1);
+
+	return ast_safe_spawn(arg.v[0], arg.v, NULL, fds, ARRAY_LEN(fds), NULL, 0);
+}
+
 static char *vm_check_password_shell(char *command, char *buf, size_t len)
 {
 	int fds[2], pid = 0;
@@ -1718,7 +1742,10 @@ static char *vm_check_password_shell(char *command, char *buf, size_t len)
 		snprintf(buf, len, "FAILURE: Pipe failed: %s", strerror(errno));
 	} else {
 		/* good to go*/
-		pid = ast_safe_fork(0);
+		pid = vm_check_password_shell_posix(command, fds[1]);
+		if (pid < 0) {
+			pid = ast_safe_fork(0);
+		}
 
 		if (pid < 0) {
 			/* ok maybe not */
@@ -1735,7 +1762,7 @@ static char *vm_check_password_shell(char *command, char *buf, size_t len)
 		} else {
 			/*  child */
 			AST_DECLARE_APP_ARGS(arg,
-				AST_APP_ARG(v)[20];
+				AST_APP_ARG(v)[21];
 			);
 			char *mycmd = ast_strdupa(command);
 
@@ -1744,7 +1771,8 @@ static char *vm_check_password_shell(char *command, char *buf, size_t len)
 			close(fds[1]);
 			ast_close_fds_above_n(STDOUT_FILENO);
 
-			AST_NONSTANDARD_APP_ARGS(arg, mycmd, ' ');
+			/* At most 20 arguments, so that v[20] stays NULL and ends the list */
+			arg.argc = ast_app_separate_args(mycmd, ' ', arg.v, ARRAY_LEN(arg.v) - 1);
 
 			execv(arg.v[0], arg.v);
 			printf("FAILURE: %s", strerror(errno));
