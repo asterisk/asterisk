@@ -42,6 +42,7 @@
 
 #include "asterisk.h"
 #include <sys/ioctl.h>
+#include "asterisk/app.h"
 #include "asterisk/cli.h"
 #include "asterisk/file.h"
 #include "asterisk/channel.h"
@@ -875,15 +876,15 @@ static void *video_thread(void *arg)
 	 */
 	if (!ast_strlen_zero(env->sdl_videodriver)) { /* override */
 		const char *s = getenv("DISPLAY");
-		setenv("SDL_VIDEODRIVER", env->sdl_videodriver, 1);
+		ast_setenv("SDL_VIDEODRIVER", env->sdl_videodriver, 1);
 		if (s && !strcasecmp(env->sdl_videodriver, "aalib-console")) {
 			ast_copy_string(save_display, s, sizeof(save_display));
-			unsetenv("DISPLAY");
+			ast_unsetenv("DISPLAY");
 		}
 	}
 	sdl_setup(env);
 	if (!ast_strlen_zero(save_display)) {
-		setenv("DISPLAY", save_display, 1);
+		ast_setenv("DISPLAY", save_display, 1);
 	}
 
 	ast_mutex_init(&env->dec_lock);	/* used to sync decoder and renderer */

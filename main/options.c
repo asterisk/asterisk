@@ -89,6 +89,7 @@ long option_minmemfree;
 int ast_option_rtpusedynamic = 1;
 unsigned int ast_option_rtpptdynamic = 35;
 int ast_option_disable_remote_console_shell = 0;
+int ast_option_use_posix_spawn = 0;
 /*! @} */
 
 struct ast_eid ast_eid_default;
@@ -474,6 +475,8 @@ void load_asterisk_conf(void)
 			ast_set2_flag64(&ast_options, ast_true(v->value), AST_OPT_FLAG_HIDE_MESSAGING_AMI_EVENTS);
 		} else if (!strcasecmp(v->name, "sounds_search_custom_dir")) {
 			ast_set2_flag64(&ast_options, ast_true(v->value), AST_OPT_FLAG_SOUNDS_SEARCH_CUSTOM);
+		} else if (!strcasecmp(v->name, "use_posix_spawn")) {
+			ast_option_use_posix_spawn = ast_true(v->value);
 		} else if (!strcasecmp(v->name, "channel_storage_backend")) {
 			internal_channel_set_current_storage_driver(v->value);
 		} else if (!strcasecmp(v->name, "disable_remote_console_shell")) {

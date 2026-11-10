@@ -26,6 +26,8 @@
  ***/
 
 #define ASTMM_LIBC ASTMM_IGNORE
+/* Defines setenv() and unsetenv() where the C library has none */
+#define AST_ENV_DIRECT
 #include "asterisk.h"
 
 #include <ctype.h>

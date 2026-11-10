@@ -645,6 +645,39 @@ static struct ast_generator moh_file_stream = {
 	.write_format_change = moh_files_write_format_change,
 };
 
+/*!
+ * \internal
+ * \brief Start the player
+ *
+ * stdout to the pipe, the other descriptors above stderr closed, the class
+ * directory, a process group of its own, and with -p normal priority.
+ *
+ * \return pid of the player
+ * \retval -1 not started, errno says why
+ */
+static pid_t spawn_mp3_player(struct mohclass *class, char **argv, int fd)
+{
+	int fds[] = { -1, fd, -1 };
+	unsigned int flags = AST_SPAWN_NEW_PGROUP | AST_SPAWN_PRIO_IF_HIGH;
+	const char *dir = NULL;
+
+	if (strncasecmp(class->dir, "http://", 7) && strcasecmp(class->dir, "nodir")) {
+		dir = class->dir;
+	}
+
+	if (ast_test_flag(class, MOH_CUSTOM)) {
+		const char *const paths[] = { argv[0], NULL };
+
+		return ast_safe_spawn(paths, argv, NULL, fds, ARRAY_LEN(fds), dir, flags);
+	} else {
+		/* Default install is /usr/local/bin, many places have it in /usr/bin, else PATH */
+		const char *const paths[] = { LOCAL_MPG_123, MPG_123, "mpg123", NULL };
+
+		return ast_safe_spawn(paths, argv, NULL, fds, ARRAY_LEN(fds), dir,
+			flags | AST_SPAWN_SEARCH_PATH);
+	}
+}
+
 static int spawn_mp3(struct mohclass *class)
 {
 	int fds[2];
@@ -741,48 +774,14 @@ static int spawn_mp3(struct mohclass *class)
 	}
 
 	time(&class->start);
-	class->pid = ast_safe_fork(0);
+	class->pid = spawn_mp3_player(class, argv, fds[1]);
 	if (class->pid < 0) {
+		ast_log(LOG_WARNING, "MOH: exec failed: %s\n", strerror(errno));
 		close(fds[0]);
 		close(fds[1]);
-		ast_log(LOG_WARNING, "Fork failed: %s\n", strerror(errno));
 		return -1;
 	}
-	if (!class->pid) {
-		if (ast_opt_high_priority)
-			ast_set_priority(0);
-
-		close(fds[0]);
-		/* Stdout goes to pipe */
-		dup2(fds[1], STDOUT_FILENO);
-
-		/* Close everything else */
-		ast_close_fds_above_n(STDERR_FILENO);
-
-		/* Child */
-		if (strncasecmp(class->dir, "http://", 7) && strcasecmp(class->dir, "nodir") && chdir(class->dir) < 0) {
-			ast_log(LOG_WARNING, "chdir() failed: %s\n", strerror(errno));
-			_exit(1);
-		}
-		setpgid(0, getpid());
-		if (ast_test_flag(class, MOH_CUSTOM)) {
-			execv(argv[0], argv);
-		} else {
-			/* Default install is /usr/local/bin */
-			execv(LOCAL_MPG_123, argv);
-			/* Many places have it in /usr/bin */
-			execv(MPG_123, argv);
-			/* Check PATH as a last-ditch effort */
-			execvp("mpg123", argv);
-		}
-		/* Can't use logger, since log FDs are closed */
-		fprintf(stderr, "MOH: exec failed: %s\n", strerror(errno));
-		close(fds[1]);
-		_exit(1);
-	} else {
-		/* Parent */
-		close(fds[1]);
-	}
+	close(fds[1]);
 	return fds[0];
 }
 

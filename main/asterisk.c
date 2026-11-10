@@ -561,6 +561,7 @@ static char *handle_show_settings(struct ast_cli_entry *e, int cmd, struct ast_c
 	ast_cli(a->fd, "  Generic PLC on equal codecs: %s\n", ast_opt_generic_plc_on_equal_codecs ? "Enabled" : "Disabled");
 	ast_cli(a->fd, "  Hide Msg Chan AMI events:    %s\n", ast_opt_hide_messaging_ami_events ? "Enabled" : "Disabled");
 	ast_cli(a->fd, "  Sounds search custom dir:    %s\n", ast_opt_sounds_search_custom ? "Enabled" : "Disabled");
+	ast_cli(a->fd, "  Use posix_spawn():           %s\n", ast_safe_spawn_status());
 	ast_cli(a->fd, "  Min DTMF duration::          %u\n", option_dtmfminduration);
 #if !defined(LOW_MEMORY)
 	ast_cli(a->fd, "  Cache media frames:          %s\n", ast_opt_cache_media_frames ? "Enabled" : "Disabled");
@@ -1246,7 +1247,14 @@ int ast_safe_execvp(int dualfork, const char *file, char *const argv[])
 
 int ast_safe_system(const char *s)
 {
-	pid_t pid = safe_exec_prep(0);
+	pid_t pid;
+
+	pid = ast_safe_system_spawn(s);
+	if (pid > 0) {
+		return safe_exec_wait(pid);
+	}
+
+	pid = safe_exec_prep(0);
 
 	if (pid == 0) {
 		execl("/bin/sh", "/bin/sh", "-c", s, (char *) NULL);
@@ -3589,14 +3597,14 @@ static void run_startup_commands(enum startup_commands_phase phase)
 
 static void env_init(void)
 {
-	setenv("AST_SYSTEMNAME", ast_config_AST_SYSTEM_NAME, 1);
-	setenv("AST_BUILD_HOST", ast_build_hostname, 1);
-	setenv("AST_BUILD_DATE", ast_build_date, 1);
-	setenv("AST_BUILD_KERNEL", ast_build_kernel, 1);
-	setenv("AST_BUILD_MACHINE", ast_build_machine, 1);
-	setenv("AST_BUILD_OS", ast_build_os, 1);
-	setenv("AST_BUILD_USER", ast_build_user, 1);
-	setenv("AST_VERSION", ast_get_version(), 1);
+	ast_setenv("AST_SYSTEMNAME", ast_config_AST_SYSTEM_NAME, 1);
+	ast_setenv("AST_BUILD_HOST", ast_build_hostname, 1);
+	ast_setenv("AST_BUILD_DATE", ast_build_date, 1);
+	ast_setenv("AST_BUILD_KERNEL", ast_build_kernel, 1);
+	ast_setenv("AST_BUILD_MACHINE", ast_build_machine, 1);
+	ast_setenv("AST_BUILD_OS", ast_build_os, 1);
+	ast_setenv("AST_BUILD_USER", ast_build_user, 1);
+	ast_setenv("AST_VERSION", ast_get_version(), 1);
 }
 
 static void print_intro_message(const char *runuser, const char *rungroup)

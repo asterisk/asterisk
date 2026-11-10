@@ -2323,13 +2323,54 @@ static enum agi_result launch_ha_netscript(char *agiurl, char *argv[], int *fds)
 	return AGI_RESULT_FAILURE;
 }
 
+/*!
+ * \internal
+ * \brief Start an AGI script
+ *
+ * The AST_* environment variables, normal priority, stdin and stdout to the
+ * pipes, for EAGI the audio pipe on fd 3 (otherwise fd 3 is closed), the
+ * other descriptors above stderr closed.
+ *
+ * \param audio The audio pipe for EAGI, -1 for AGI
+ *
+ * \return pid of the script; the caller waits and calls ast_safe_fork_cleanup()
+ * \retval -1 not started, errno says why
+ */
+static pid_t launch_script_spawn(char *script, char *argv[], int in, int out, int audio)
+{
+	const char *const paths[] = { script, NULL };
+	/* Pass paths to AGI via environmental variables */
+	const char *const env[] = {
+		"AST_CONFIG_DIR", ast_config_AST_CONFIG_DIR,
+		"AST_CONFIG_FILE", ast_config_AST_CONFIG_FILE,
+		"AST_MODULE_DIR", ast_config_AST_MODULE_DIR,
+		"AST_SPOOL_DIR", ast_config_AST_SPOOL_DIR,
+		"AST_MONITOR_DIR", ast_config_AST_MONITOR_DIR,
+		"AST_VAR_DIR", ast_config_AST_VAR_DIR,
+		"AST_DATA_DIR", ast_config_AST_DATA_DIR,
+		"AST_LOG_DIR", ast_config_AST_LOG_DIR,
+		"AST_AGI_DIR", ast_config_AST_AGI_DIR,
+		"AST_KEY_DIR", ast_config_AST_KEY_DIR,
+		"AST_RUN_DIR", ast_config_AST_RUN_DIR,
+		NULL
+	};
+	int fds[] = { in, out, -1, audio };
+
+	/*
+	 * Without EAGI only fds 0-2 are kept, which closes fd 3 as well.
+	 * Don't run AGI scripts with realtime priority -- it causes audio stutter.
+	 */
+	return ast_safe_spawn(paths, argv, env, fds, audio < 0 ? 3 : 4, NULL,
+		AST_SPAWN_STOP_REAPER | AST_SPAWN_PRIO_ALWAYS);
+}
+
 static enum agi_result launch_script(struct ast_channel *chan, char *script, int argc, char *argv[], int *fds, int *efd, int *opid, int *safe_fork_called)
 {
 	char tmp[256];
 	int pid, toast[2], fromast[2], audio[2], res;
 	struct stat st;
 
-	/* We should not call ast_safe_fork_cleanup() if we never call ast_safe_fork(1) */
+	/* Only set once the script has started: then ast_safe_fork_cleanup() is needed */
 	*safe_fork_called = 0;
 
 	if (!strncasecmp(script, "agi://", 6)) {
@@ -2386,50 +2427,21 @@ static enum agi_result launch_script(struct ast_channel *chan, char *script, int
 		}
 	}
 
-	*safe_fork_called = 1;
-
-	if ((pid = ast_safe_fork(1)) < 0) {
-		ast_log(LOG_WARNING, "Failed to fork(): %s\n", strerror(errno));
+	pid = launch_script_spawn(script, argv, fromast[0], toast[1], efd ? audio[0] : -1);
+	if (pid < 0) {
+		ast_log(LOG_WARNING, "Failed to execute '%s': %s\n", script, strerror(errno));
+		close(fromast[0]);
+		close(fromast[1]);
+		close(toast[0]);
+		close(toast[1]);
+		if (efd) {
+			close(audio[0]);
+			close(audio[1]);
+		}
 		return AGI_RESULT_FAILURE;
 	}
-	if (!pid) {
-		/* Pass paths to AGI via environmental variables */
-		setenv("AST_CONFIG_DIR", ast_config_AST_CONFIG_DIR, 1);
-		setenv("AST_CONFIG_FILE", ast_config_AST_CONFIG_FILE, 1);
-		setenv("AST_MODULE_DIR", ast_config_AST_MODULE_DIR, 1);
-		setenv("AST_SPOOL_DIR", ast_config_AST_SPOOL_DIR, 1);
-		setenv("AST_MONITOR_DIR", ast_config_AST_MONITOR_DIR, 1);
-		setenv("AST_VAR_DIR", ast_config_AST_VAR_DIR, 1);
-		setenv("AST_DATA_DIR", ast_config_AST_DATA_DIR, 1);
-		setenv("AST_LOG_DIR", ast_config_AST_LOG_DIR, 1);
-		setenv("AST_AGI_DIR", ast_config_AST_AGI_DIR, 1);
-		setenv("AST_KEY_DIR", ast_config_AST_KEY_DIR, 1);
-		setenv("AST_RUN_DIR", ast_config_AST_RUN_DIR, 1);
+	*safe_fork_called = 1;
 
-		/* Don't run AGI scripts with realtime priority -- it causes audio stutter */
-		ast_set_priority(0);
-
-		/* Redirect stdin and out, provide enhanced audio channel if desired */
-		dup2(fromast[0], STDIN_FILENO);
-		dup2(toast[1], STDOUT_FILENO);
-		if (efd)
-			dup2(audio[0], STDERR_FILENO + 1);
-		else
-			close(STDERR_FILENO + 1);
-
-		/* Close everything but stdin/out/error */
-		ast_close_fds_above_n(STDERR_FILENO + 1);
-
-		/* Execute script */
-		/* XXX argv should be deprecated in favor of passing agi_argX paramaters */
-		execv(script, argv);
-		/* Can't use ast_log since FD's are closed */
-		ast_child_verbose(1, "Failed to execute '%s': %s", script, strerror(errno));
-		/* Special case to set status of AGI to failure */
-		fprintf(stdout, "failure\n");
-		fflush(stdout);
-		_exit(1);
-	}
 	ast_verb(3, "Launched AGI Script %s\n", script);
 	fds[0] = toast[0];
 	fds[1] = fromast[1];
@@ -4670,8 +4682,9 @@ static int agi_exec_full(struct ast_channel *chan, const char *data, int enhance
 	char *buf;
 	int fds[2], efd = -1, pid = -1;
 	int safe_fork_called = 0;
+	/* One more slot than arguments, for the NULL that ends the list */
 	AST_DECLARE_APP_ARGS(args,
-		AST_APP_ARG(arg)[MAX_ARGS];
+		AST_APP_ARG(arg)[MAX_ARGS + 1];
 	);
 	AGI agi;
 
@@ -4683,7 +4696,7 @@ static int agi_exec_full(struct ast_channel *chan, const char *data, int enhance
 		ast_debug(3, "Hungup channel detected, running agi in dead mode.\n");
 	memset(&agi, 0, sizeof(agi));
 	buf = ast_strdupa(data);
-	AST_STANDARD_APP_ARGS(args, buf);
+	args.argc = ast_app_separate_args(buf, ',', args.argv, MAX_ARGS);
 	args.arg[args.argc] = NULL;
 #if 0
 	 /* Answer if need be */
