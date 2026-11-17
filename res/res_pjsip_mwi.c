@@ -37,6 +37,7 @@
 #include "asterisk/astobj2.h"
 #include "asterisk/taskprocessor.h"
 #include "asterisk/serializer.h"
+#include "asterisk/serializer_shutdown_group.h"
 #include "asterisk/sorcery.h"
 #include "asterisk/stasis.h"
 #include "asterisk/mwi.h"
@@ -45,8 +46,6 @@ struct mwi_subscription;
 
 AO2_GLOBAL_OBJ_STATIC(mwi_unsolicited);
 AO2_GLOBAL_OBJ_STATIC(mwi_solicited);
-
-static char *default_voicemail_extension;
 
 #define STASIS_BUCKETS 13
 #define MWI_BUCKETS 53
@@ -64,6 +63,10 @@ static char *default_voicemail_extension;
 
 /*! Pool of serializers to use if not supplied. */
 static struct ast_serializer_pool *mwi_serializer_pool;
+
+/*! MWI stasis subscriptions still holding their mwi_subscription. Unload waits
+ * on this, as runtime unsubscribes don't join. None start once shutdown is final. */
+static struct ast_serializer_shutdown_group *mwi_stasis_group;
 
 static void mwi_subscription_shutdown(struct ast_sip_subscription *sub);
 static void mwi_to_ami(struct ast_sip_subscription *sub, struct ast_str **buf);
@@ -161,6 +164,7 @@ static struct mwi_stasis_subscription *mwi_stasis_subscription_alloc(const char 
 		ao2_ref(mwi_sub, -1);
 		return NULL;
 	}
+	ast_serializer_shutdown_group_inc(mwi_stasis_group);
 
 	stasis_subscription_accept_message_type(
 		ast_mwi_subscriber_subscription(mwi_stasis_sub->mwi_subscriber),
@@ -221,7 +225,7 @@ static void mwi_subscription_destructor(void *obj)
 	struct mwi_subscription *sub = obj;
 
 	ast_debug(3, "Destroying MWI subscription for endpoint %s\n", sub->id);
-	if (sub->is_solicited) {
+	if (sub->is_solicited && sub->sip_sub) {
 		ast_sip_subscription_destroy(sub->sip_sub);
 	}
 	ao2_cleanup(sub->stasis_subs);
@@ -345,13 +349,14 @@ static int get_message_count(void *obj, void *arg, int flags)
 static void set_voicemail_extension(pj_pool_t *pool, pjsip_sip_uri *local_uri,
 	struct ast_sip_message_accumulator *counter, const char *voicemail_extension)
 {
+	RAII_VAR(char *, default_extension, NULL, ast_free);
 	pjsip_sip_uri *account_uri;
-	const char *vm_exten;
+	const char *vm_exten = voicemail_extension;
 
-	if (ast_strlen_zero(voicemail_extension)) {
-		vm_exten = default_voicemail_extension;
-	} else {
-		vm_exten = voicemail_extension;
+	if (ast_strlen_zero(vm_exten)) {
+		/* A solicited NOTIFY can outlive the MWI shutdown group. */
+		default_extension = ast_sip_get_default_voicemail_extension();
+		vm_exten = default_extension;
 	}
 
 	if (!ast_strlen_zero(vm_exten)) {
@@ -537,6 +542,7 @@ static void send_unsolicited_mwi_notify(struct mwi_subscription *sub,
 
 static void send_mwi_notify(struct mwi_subscription *sub)
 {
+	struct ast_sip_subscription *sip_sub = NULL;
 	struct ast_sip_message_accumulator counter = {
 		.old_msgs = 0,
 		.new_msgs = 0,
@@ -547,14 +553,25 @@ static void send_mwi_notify(struct mwi_subscription *sub)
 		.body_data = &counter,
 	};
 
+	if (sub->is_solicited) {
+		/* Shutdown may detach on the PJSIP monitor thread. The tree reference
+		 * is released on this serializer, after this task returns. */
+		ao2_lock(sub);
+		sip_sub = sub->sip_sub;
+		ao2_unlock(sub);
+		if (!sip_sub) {
+			return;
+		}
+	}
+
 	ao2_callback(sub->stasis_subs, OBJ_NODATA, get_message_count, &counter);
 
-	if (sub->is_solicited) {
-		const char *resource = ast_sip_subscription_get_resource_name(sub->sip_sub);
-		struct ast_sip_endpoint *endpoint = ast_sip_subscription_get_endpoint(sub->sip_sub);
+	if (sip_sub) {
+		const char *resource = ast_sip_subscription_get_resource_name(sip_sub);
+		struct ast_sip_endpoint *endpoint = ast_sip_subscription_get_endpoint(sip_sub);
 		struct ast_sip_aor *aor = find_aor_for_resource(endpoint, resource);
-		pjsip_dialog *dlg = ast_sip_subscription_get_dialog(sub->sip_sub);
-		pjsip_sip_uri *sip_uri = ast_sip_subscription_get_sip_uri(sub->sip_sub);
+		pjsip_dialog *dlg = ast_sip_subscription_get_dialog(sip_sub);
+		pjsip_sip_uri *sip_uri = ast_sip_subscription_get_sip_uri(sip_sub);
 
 		if (aor && dlg && sip_uri) {
 			set_voicemail_extension(dlg->pool, sip_uri, &counter, aor->voicemail_extension);
@@ -562,7 +579,7 @@ static void send_mwi_notify(struct mwi_subscription *sub)
 
 		ao2_cleanup(aor);
 		ao2_cleanup(endpoint);
-		ast_sip_subscription_notify(sub->sip_sub, &data, sub->terminate);
+		ast_sip_subscription_notify(sip_sub, &data, sub->terminate);
 
 		return;
 	}
@@ -570,19 +587,62 @@ static void send_mwi_notify(struct mwi_subscription *sub)
 	send_unsolicited_mwi_notify(sub, &counter);
 }
 
+/*!
+ * \internal
+ * \brief Remove a stasis subscription without waiting for its final message
+ *
+ * \note This must not join. It runs on PJSIP serializers (subscription
+ * shutdown, MWI SUBSCRIBE) and on the contact observer, in places with
+ * container locks held. A join waits on the stasis taskpool, and a stasis
+ * executor can itself be waiting on a PJSIP serializer, for example in
+ * subscription_tree_destructor() called from an extension state callback.
+ *
+ * The stasis subscription holds its own reference to the mwi_subscription,
+ * released when the final message is processed (see mwi_stasis_cb()), so
+ * the mwi_subscription stays valid for any message still pending. Such a
+ * message is handled as usual: an MWI state change queues a NOTIFY. That
+ * NOTIFY counts only the mailboxes still subscribed on the mwi_subscription,
+ * so once all of them are removed it reports no messages. By caller:
+ *
+ * - mwi_subscription_shutdown(): the solicited subscription is ending, or is
+ *   replaced on a resource list refresh. It detaches the SIP subscription
+ *   first, so nothing is sent.
+ * - allow_and_or_replace_unsolicited(): a SUBSCRIBE replaces an unsolicited
+ *   subscription. One more unsolicited NOTIFY can go to the endpoint's
+ *   contacts, besides the NOTIFYs of the new solicited subscription.
+ * - unsubscribe() from mwi_contact_deleted(): the endpoint has no contacts
+ *   left, so nothing is sent, unless a contact registers again before the
+ *   NOTIFY runs, in which case that contact gets it.
+ * - unsubscribe() from create_mwi_subscriptions(): the subscriptions are
+ *   recreated for a configuration change, and the old one can still send a
+ *   NOTIFY to the endpoint's contacts.
+ * - unsubscribe() from unload_module(): unload waits for the final messages,
+ *   which come after any other pending message, and then for the MWI
+ *   serializer pool.
+ *
+ * It was already like this with the join: pending messages were handled
+ * during the join, but the NOTIFY tasks they queued could still run after it.
+ */
 static int unsubscribe_stasis(void *obj, void *arg, int flags)
 {
 	struct mwi_stasis_subscription *mwi_stasis = obj;
 
 	if (mwi_stasis->mwi_subscriber) {
 		ast_debug(3, "Removing stasis subscription to mailbox %s\n", mwi_stasis->mailbox);
-		mwi_stasis->mwi_subscriber = ast_mwi_unsubscribe_and_join(mwi_stasis->mwi_subscriber);
+		mwi_stasis->mwi_subscriber = ast_mwi_unsubscribe(mwi_stasis->mwi_subscriber);
 	}
 	return CMP_MATCH;
 }
 
 static int create_unsolicited_mwi_subscriptions(struct ast_sip_endpoint *endpoint,
 	int recreate, int send_now, struct ao2_container *unsolicited_mwi, struct ao2_container *solicited_mwi);
+
+/*! \brief Release a detached SIP subscription's reference to its tree */
+static int release_sip_subscription(void *data)
+{
+	ast_sip_subscription_destroy(data);
+	return 0;
+}
 
 static void mwi_subscription_shutdown(struct ast_sip_subscription *sub)
 {
@@ -598,6 +658,24 @@ static void mwi_subscription_shutdown(struct ast_sip_subscription *sub)
 	}
 
 	mwi_sub = mwi_datastore->data;
+
+	/*
+	 * Detach the SIP subscription before removing the stasis subscriptions.
+	 * Their pending messages are handled after this returns, while pubsub can
+	 * free the SIP subscription once the tasks already queued on its serializer
+	 * have run, as a resource list refresh does. Our reference to its tree is
+	 * released by a task queued now, ahead of that, so a caller still using the
+	 * tree, such as ast_sip_subscription_notify() sending a terminating NOTIFY,
+	 * finishes first.
+	 */
+	ao2_lock(mwi_sub);
+	mwi_sub->sip_sub = NULL;
+	ao2_unlock(mwi_sub);
+	if (ast_sip_push_task(ast_sip_subscription_get_serializer(sub), release_sip_subscription, sub)) {
+		/* Out of memory. Releasing it here could pull the tree out from under a
+		 * NOTIFY in progress, so the reference is knowingly leaked instead. */
+		ast_log(LOG_ERROR, "Unable to release SIP subscription for MWI endpoint '%s'\n", mwi_sub->id);
+	}
 
 	ao2_callback(mwi_sub->stasis_subs, OBJ_UNLINK | OBJ_NODATA | OBJ_MULTIPLE, unsubscribe_stasis, NULL);
 	ast_sip_subscription_remove_datastore(sub, MWI_DATASTORE);
@@ -752,8 +830,12 @@ static int allow_and_or_replace_unsolicited(struct ast_sip_endpoint *endpoint, c
 	ast_debug(1, "Unsolicited subscription being replaced by solicited for "
 			"endpoint '%s' mailbox '%s'\n", ast_sorcery_object_get_id(endpoint), mailbox);
 
-	unsubscribe_stasis(mwi_stasis, NULL, 0);
+	/*
+	 * Unlink before unsubscribing: get_message_count() reads mwi_subscriber
+	 * while holding the container lock, and unsubscribing frees it.
+	 */
 	ao2_unlink(mwi_sub->stasis_subs, mwi_stasis);
+	unsubscribe_stasis(mwi_stasis, NULL, 0);
 
 	if (!endpoint->subscription.mwi.aggregate) {
 		ao2_unlink(unsolicited_mwi, mwi_sub);
@@ -1007,15 +1089,26 @@ static int mwi_subscription_established(struct ast_sip_subscription *sip_sub)
 	const char *resource = ast_sip_subscription_get_resource_name(sip_sub);
 	struct mwi_subscription *sub;
 	struct ast_sip_endpoint *endpoint = ast_sip_subscription_get_endpoint(sip_sub);
-	struct ao2_container *solicited_mwi;
+	struct ao2_container *solicited_mwi = ao2_global_obj_ref(mwi_solicited);
 
-	/* no aor in uri? subscribe to all on endpoint */
-	if (ast_strlen_zero(resource)) {
+	if (!solicited_mwi) {
+		ao2_cleanup(endpoint);
+		return -1;
+	}
+
+	/* Unload drains solicited_mwi under its lock, so create and link under it too */
+	ao2_lock(solicited_mwi);
+	if (ast_shutdown_final()) {
+		sub = NULL;
+	} else if (ast_strlen_zero(resource)) {
+		/* no aor in uri? subscribe to all on endpoint */
 		sub = mwi_subscribe_all(endpoint, sip_sub);
 	} else {
 		sub = mwi_subscribe_single(endpoint, sip_sub, resource);
 	}
 	if (!sub) {
+		ao2_unlock(solicited_mwi);
+		ao2_ref(solicited_mwi, -1);
 		ao2_cleanup(endpoint);
 		return -1;
 	}
@@ -1028,11 +1121,9 @@ static int mwi_subscription_established(struct ast_sip_subscription *sip_sub)
 		ast_sip_subscription_remove_datastore(sip_sub, MWI_DATASTORE);
 	}
 
-	solicited_mwi = ao2_global_obj_ref(mwi_solicited);
-	if (solicited_mwi) {
-		ao2_link(solicited_mwi, sub);
-		ao2_ref(solicited_mwi, -1);
-	}
+	ao2_link_flags(solicited_mwi, sub, OBJ_NOLOCK);
+	ao2_unlock(solicited_mwi);
+	ao2_ref(solicited_mwi, -1);
 
 	ao2_cleanup(sub);
 	ao2_cleanup(endpoint);
@@ -1127,29 +1218,52 @@ static int serialized_notify(void *userdata)
 
 static int serialized_cleanup(void *userdata)
 {
-	struct mwi_subscription *mwi_sub = userdata;
-
-	/* This is getting rid of the reference that was added
-	 * just before this serialized task was pushed.
-	 */
-	ao2_cleanup(mwi_sub);
-	/* This is getting rid of the reference held by the
-	 * stasis subscription
-	 */
-	ao2_cleanup(mwi_sub);
+	/* Release the reference held by the stasis subscription */
+	ao2_ref(userdata, -1);
+	ast_serializer_shutdown_group_dec(mwi_stasis_group);
 	return 0;
+}
+
+/*!
+ * \internal
+ * \brief Get a reference to the serializer of a solicited subscription's SIP
+ * subscription, or NULL once mwi_subscription_shutdown() has detached it
+ *
+ * The SIP subscription tree only lends its serializer, and a task queued on it
+ * can release the tree, and with it the serializer, before ast_sip_push_task()
+ * has returned, so callers hold their own reference until then.
+ */
+static struct ast_taskprocessor *sip_serializer_ref(struct mwi_subscription *mwi_sub)
+{
+	struct ast_taskprocessor *serializer = NULL;
+
+	ao2_lock(mwi_sub);
+	if (mwi_sub->sip_sub) {
+		serializer = ao2_bump(ast_sip_subscription_get_serializer(mwi_sub->sip_sub));
+	}
+	ao2_unlock(mwi_sub);
+
+	return serializer;
 }
 
 static int send_notify(void *obj, void *arg, int flags)
 {
 	struct mwi_subscription *mwi_sub = obj;
-	struct ast_taskprocessor *serializer = mwi_sub->is_solicited
-		? ast_sip_subscription_get_serializer(mwi_sub->sip_sub)
-		: ast_serializer_pool_get(mwi_serializer_pool);
+	struct ast_taskprocessor *serializer = NULL;
 
-	if (ast_sip_push_task(serializer, serialized_notify, ao2_bump(mwi_sub))) {
+	if (mwi_sub->is_solicited) {
+		serializer = sip_serializer_ref(mwi_sub);
+		if (!serializer) {
+			/* Detached, nothing left to notify */
+			return 0;
+		}
+	}
+
+	if (ast_sip_push_task(serializer ? serializer : ast_serializer_pool_get(mwi_serializer_pool),
+			serialized_notify, ao2_bump(mwi_sub))) {
 		ao2_ref(mwi_sub, -1);
 	}
+	ast_taskprocessor_unreference(serializer);
 
 	return 0;
 }
@@ -1160,9 +1274,24 @@ static void mwi_stasis_cb(void *userdata, struct stasis_subscription *sub,
 	struct mwi_subscription *mwi_sub = userdata;
 
 	if (stasis_subscription_final_message(sub, msg)) {
-		if (ast_sip_push_task(ast_serializer_pool_get(mwi_serializer_pool),
-				serialized_cleanup, ao2_bump(mwi_sub))) {
+		/*
+		 * Only destroying a solicited one that is still attached to its SIP
+		 * subscription, which happens at unload, can wait on PJSIP: do that on
+		 * its own serializer, after any NOTIFY queued there.
+		 */
+		struct ast_taskprocessor *serializer = mwi_sub->is_solicited ? sip_serializer_ref(mwi_sub) : NULL;
+
+		if (!serializer) {
 			ao2_ref(mwi_sub, -1);
+			ast_serializer_shutdown_group_dec(mwi_stasis_group);
+		} else {
+			if (ast_sip_push_task(serializer, serialized_cleanup, mwi_sub)) {
+				/* Out of memory. Releasing it here could wait on PJSIP, so keep it,
+				 * and don't make unload wait for it. */
+				ast_log(LOG_ERROR, "Unable to queue MWI cleanup for endpoint '%s'\n", mwi_sub->id);
+				ast_serializer_shutdown_group_dec(mwi_stasis_group);
+			}
+			ast_taskprocessor_unreference(serializer);
 		}
 		return;
 	}
@@ -1194,7 +1323,8 @@ static int create_unsolicited_mwi_subscriptions(struct ast_sip_endpoint *endpoin
 	char *mailbox;
 	int sub_added = 0;
 
-	if (ast_strlen_zero(endpoint->subscription.mwi.mailboxes)) {
+	/* Callers hold the unsolicited_mwi lock, the one unload drains it under */
+	if (ast_shutdown_final() || ast_strlen_zero(endpoint->subscription.mwi.mailboxes)) {
 		return 0;
 	}
 
@@ -1295,6 +1425,15 @@ static int unsubscribe(void *obj, void *arg, int flags)
 	struct mwi_subscription *mwi_sub = obj;
 
 	ao2_callback(mwi_sub->stasis_subs, OBJ_UNLINK | OBJ_NODATA | OBJ_MULTIPLE, unsubscribe_stasis, NULL);
+	if (mwi_sub->is_solicited) {
+		/* Only reached at unload: break the reference loop with the SIP subscription,
+		 * unless mwi_subscription_shutdown() already detached it */
+		ao2_lock(mwi_sub);
+		if (mwi_sub->sip_sub) {
+			ast_sip_subscription_remove_datastore(mwi_sub->sip_sub, MWI_DATASTORE);
+		}
+		ao2_unlock(mwi_sub);
+	}
 
 	return CMP_MATCH;
 }
@@ -1505,8 +1644,6 @@ static void mwi_startup_event_cb(void *data, struct stasis_subscription *sub, st
 
 static void global_loaded(const char *object_type)
 {
-	ast_free(default_voicemail_extension);
-	default_voicemail_extension = ast_sip_get_default_voicemail_extension();
 	ast_serializer_pool_set_alerts(mwi_serializer_pool,
 		ast_sip_get_mwi_tps_queue_high(), ast_sip_get_mwi_tps_queue_low());
 }
@@ -1538,6 +1675,8 @@ static int unload_module(void)
 
 	if (ast_shutdown_final()) {
 		struct ao2_container *unsolicited_mwi;
+		struct ao2_container *solicited_mwi;
+		int remaining;
 
 		ast_sorcery_observer_remove(ast_sip_get_sorcery(), "global", &global_observer);
 		ast_sorcery_observer_remove(ast_sip_get_sorcery(), "contact", &mwi_contact_observer);
@@ -1548,7 +1687,21 @@ static int unload_module(void)
 			ao2_ref(unsolicited_mwi, -1);
 		}
 
-		ao2_global_obj_release(mwi_solicited);
+		solicited_mwi = ao2_global_obj_replace(mwi_solicited, NULL);
+		if (solicited_mwi) {
+			ao2_callback(solicited_mwi, OBJ_NODATA | OBJ_MULTIPLE, unsubscribe, NULL);
+			ao2_ref(solicited_mwi, -1);
+		}
+
+		/* Wait for every final message, also from earlier runtime unsubscribes */
+		remaining = ast_serializer_shutdown_group_join(mwi_stasis_group, MAX_UNLOAD_TIMEOUT_TIME);
+		if (remaining) {
+			ast_log(LOG_WARNING, "Unload incomplete.  Could not stop %d MWI stasis subscriptions.  Try again later.\n",
+				remaining);
+			return -1;
+		}
+		ao2_ref(mwi_stasis_group, -1);
+		mwi_stasis_group = NULL;
 
 		if (ast_serializer_pool_destroy(mwi_serializer_pool)) {
 			ast_log(LOG_WARNING, "Unload incomplete. Try again later\n");
@@ -1558,8 +1711,6 @@ static int unload_module(void)
 
 		ast_sip_unregister_subscription_handler(&mwi_handler);
 
-		ast_free(default_voicemail_extension);
-		default_voicemail_extension = NULL;
 		return 0;
 	} else {
 		return -1;
@@ -1570,7 +1721,13 @@ static int load_module(void)
 {
 	struct ao2_container *mwi_container;
 
+	mwi_stasis_group = ast_serializer_shutdown_group_alloc();
+	if (!mwi_stasis_group) {
+		return AST_MODULE_LOAD_DECLINE;
+	}
+
 	if (ast_sip_register_subscription_handler(&mwi_handler)) {
+		ao2_cleanup(mwi_stasis_group);
 		return AST_MODULE_LOAD_DECLINE;
 	}
 
