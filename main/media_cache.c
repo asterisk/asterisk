@@ -129,8 +129,11 @@ static void media_cache_item_del_from_astdb(struct ast_bucket_file *bucket_file)
  * \brief Update the name of the file backing a \c bucket_file
  * \param bucket_file The \ref ast_bucket_file media cache item to update
  * \param preferred_file_name The preferred name of the backing file
+ *
+ * \retval 0 success
+ * \retval -1 the file could not be given its new name
  */
-static void bucket_file_update_path(struct ast_bucket_file *bucket_file,
+static int bucket_file_update_path(struct ast_bucket_file *bucket_file,
 	const char *preferred_file_name)
 {
 	if (!ast_strlen_zero(preferred_file_name) && strcmp(bucket_file->path, preferred_file_name)) {
@@ -143,15 +146,34 @@ static void bucket_file_update_path(struct ast_bucket_file *bucket_file,
 			ast_bucket_file_metadata_get(bucket_file, "ext");
 
 		if (ext) {
+			const char *slash = strrchr(bucket_file->path, '/');
+			int dir_len = slash ? slash - bucket_file->path + 1 : 0;
+			char hash[41]; /* 40 character SHA1 hash */
 			char *new_path;
-			if (ast_asprintf(&new_path, "%s%s", bucket_file->path, ext->value) != -1) {
-				rename(bucket_file->path, new_path);
-				ast_copy_string(bucket_file->path, new_path, sizeof(bucket_file->path));
+			int res = -1;
+
+			/*
+			 * Playback finds the file by its name without the extension, so
+			 * name it after the URI to keep that name unique to the URI.
+			 */
+			ast_sha1_hash(hash, ast_sorcery_object_get_id(bucket_file));
+			if (ast_asprintf(&new_path, "%.*sbucket-%s%s", dir_len, bucket_file->path,
+					hash, ext->value) != -1) {
+				if (rename(bucket_file->path, new_path)) {
+					ast_log(LOG_WARNING, "Failed to rename '%s' to '%s': %s\n",
+						bucket_file->path, new_path, strerror(errno));
+				} else {
+					ast_copy_string(bucket_file->path, new_path, sizeof(bucket_file->path));
+					res = 0;
+				}
 				ast_free(new_path);
 			}
 			ao2_ref(ext, -1);
+			return res;
 		}
 	}
+
+	return 0;
 }
 
 int ast_media_cache_retrieve(const char *uri, const char *preferred_file_name,
@@ -223,7 +245,13 @@ int ast_media_cache_retrieve(const char *uri, const char *preferred_file_name,
 	/* We can manipulate the 'immutable' bucket_file here, as we haven't
 	 * let anyone know of its existence yet
 	 */
-	bucket_file_update_path(bucket_file, preferred_file_name);
+	if (bucket_file_update_path(bucket_file, preferred_file_name)) {
+		/* Without its extension the file cannot be played, so do not cache it */
+		ast_bucket_file_delete(bucket_file);
+		ao2_ref(bucket_file, -1);
+		ao2_unlock(media_cache);
+		return -1;
+	}
 	media_cache_item_sync_to_astdb(bucket_file);
 	ast_copy_string(file_path, bucket_file->path, len);
 	if ((ext = strrchr(file_path, '.'))) {
