@@ -178,6 +178,9 @@ static struct stasis_forward *rtp_topic_forwarder;
 /*! \brief The \ref stasis_subscription for forwarding the Security topic to the AMI topic */
 static struct stasis_forward *security_topic_forwarder;
 
+/*! \brief The \ref stasis_subscription for forwarding the channel group topic to the AMI topic */
+static struct stasis_forward *group_topic_forwarder;
+
 /*!
  * \brief Set to true (non-zero) to globally allow all dangerous AMI actions to run
  */
@@ -9625,6 +9628,8 @@ static void manager_shutdown(void)
 	rtp_topic_forwarder = NULL;
 	stasis_forward_cancel(security_topic_forwarder);
 	security_topic_forwarder = NULL;
+	stasis_forward_cancel(group_topic_forwarder);
+	group_topic_forwarder = NULL;
 	ao2_cleanup(manager_topic);
 	manager_topic = NULL;
 	STASIS_MESSAGE_TYPE_CLEANUP(ast_manager_get_generic_type);
@@ -9670,6 +9675,11 @@ static int manager_subscriptions_init(void)
 
 	security_topic_forwarder = stasis_forward_all(ast_security_topic(), manager_topic);
 	if (!security_topic_forwarder) {
+		return -1;
+	}
+
+	group_topic_forwarder = stasis_forward_all(ast_app_group_topic(), manager_topic);
+	if (!group_topic_forwarder) {
 		return -1;
 	}
 
