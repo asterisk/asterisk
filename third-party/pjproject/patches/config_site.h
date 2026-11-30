@@ -25,13 +25,22 @@
 #define NDEBUG 1
 #endif
 
+#ifndef PJ_MAX_HOSTNAME
 #define PJ_MAX_HOSTNAME (256)
+#endif
+
+#ifndef PJSIP_MAX_URL_SIZE
 #define PJSIP_MAX_URL_SIZE (512)
+#endif
+
+#ifndef PJ_IOQUEUE_MAX_HANDLES
 #ifdef PJ_HAS_LINUX_EPOLL
 #define PJ_IOQUEUE_MAX_HANDLES	(5000)
 #else
 #define PJ_IOQUEUE_MAX_HANDLES	(FD_SETSIZE)
 #endif
+#endif
+
 #define PJ_IOQUEUE_HAS_SAFE_UNREG 1
 #define PJ_IOQUEUE_MAX_EVENTS_IN_SINGLE_POLL (16)
 
@@ -108,3 +117,20 @@
  * we don't want to increase it too much.
  */
 #define PJSIP_MAX_MODULE 38
+
+/*
+ * Disable ICE check for source address match. Asterisk handles
+ * this itself and having both enabled causes the rtp stream
+ * to not be established correctly.
+ */
+
+#define PJ_ICE_SESS_CHECK_SRC_ADDR               0
+
+/*
+ * Disables internal absorption of retransmitted INVITE requests
+ * after ACK, restoring legacy behavior where retransmissions
+ * are forwarded to the application layer instead of being
+ * silently handled by the PJSIP stack.
+ */
+
+#define PJSIP_INV_ABSORB_RETRANS_AFTER_ACK 0
