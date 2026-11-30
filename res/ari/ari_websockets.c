@@ -290,8 +290,7 @@ void ari_handle_websocket(
 void ari_websocket_send_event(struct ari_ws_session *session,
 	const char *app_name, struct ast_json *message, int debug_app)
 {
-	char *remote_addr = session->ast_ws_session ? ast_sockaddr_stringify(
-			ast_websocket_remote_address(session->ast_ws_session)) : "";
+	const char *remote_addr = S_OR(session->remote_addr, "");
 	const char *msg_type, *msg_application;
 	SCOPE_ENTER(4, "%s: Dispatching message from Stasis app '%s'\n", remote_addr, app_name);
 
@@ -724,8 +723,12 @@ static int session_update(struct ari_ws_session *ari_ws_session,
 	}
 
 	ast_websocket_ref(ast_ws_session);
-	ari_ws_session->ast_ws_session = ast_ws_session;
+	/*
+	 * ast_ws_session is read by ari_websocket_send_event() with the
+	 * session locked so it must only be changed with the session locked.
+	 */
 	ao2_lock(ari_ws_session);
+	ari_ws_session->ast_ws_session = ast_ws_session;
 	for (i = 0; i < AST_VECTOR_SIZE(&ari_ws_session->message_queue); i++) {
 		struct ast_json *msg = AST_VECTOR_GET(&ari_ws_session->message_queue, i);
 		session_write(ari_ws_session, msg);
@@ -1045,8 +1048,10 @@ static void *outbound_session_handler_thread(void *obj)
 			session->connected = 0;
 			ast_websocket_close(astws, 1000);
 			/* Clean up the reference held by session_update() */
+			ao2_lock(session);
 			ast_websocket_unref(astws);
 			session->ast_ws_session = NULL;
+			ao2_unlock(session);
 			break;
 		}
 
@@ -1067,9 +1072,16 @@ static void *outbound_session_handler_thread(void *obj)
 
 		session->connected = 0;
 		ast_websocket_close(session->ast_ws_session, AST_WEBSOCKET_STATUS_GOING_AWAY);
-		/* Clean up the reference held by session_update() */
+		/*
+		 * A stasis thread may be in the middle of writing an event
+		 * to the websocket.  It does that with the session locked
+		 * so we need to lock the session before we release the
+		 * reference held by session_update() and clear the pointer.
+		 */
+		ao2_lock(session);
 		ast_websocket_unref(session->ast_ws_session);
 		session->ast_ws_session = NULL;
+		ao2_unlock(session);
 		if (session->closing) {
 			ast_debug(3, "%s: Websocket closing RC: %d\n",
 				session->session_id, (int)ao2_ref(session, 0));
