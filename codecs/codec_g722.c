@@ -109,7 +109,7 @@ static int g722tolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 	/* g722_decode expects the samples to be in the invalid samples / 2 format */
 	in_samples = f->samples / 2;
 
-	out_samples = g722_decode(&tmp->g722, &pvt->outbuf.i16[pvt->samples * sizeof(int16_t)],
+	out_samples = g722_decode(&tmp->g722, &pvt->outbuf.i16[pvt->samples],
 		(uint8_t *) f->data.ptr, in_samples);
 
 	pvt->samples += out_samples;
