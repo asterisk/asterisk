@@ -82,12 +82,83 @@
  ***/
 static char *app = "MP3Player";
 
+/*!
+ * \internal
+ * \brief Start mpg123 with ast_safe_spawn() (asterisk.conf use_posix_spawn)
+ *
+ * The same arguments and the same order of players as the fork() code in
+ * mp3play(): stdout to fd, the other descriptors above stderr closed, and
+ * with -p normal priority.
+ *
+ * \return pid of mpg123
+ * \retval -1 not started: use the fork() code
+ */
+static pid_t mp3play_posix(const char *filename, unsigned int sampling_rate, int fd)
+{
+	int fds[] = { -1, fd, -1 };
+	char sampling_rate_str[8];
+	char buffer_size_str[8];
+	char *argv[16];
+	const char *first = LOCAL_MPG_123;
+	const char *second = MPG_123;
+	int argc = 0;
+	pid_t pid;
+
+	snprintf(sampling_rate_str, 8, "%u", sampling_rate);
+
+	argv[argc++] = "mpg123";
+	argv[argc++] = "-e";
+	argv[argc++] = "s16";
+	argv[argc++] = "-q";
+	if (!strncasecmp(filename, "http://", 7)) {
+		argv[argc++] = "-s";
+		argv[argc++] = "-b";
+		if (strstr(filename, ".m3u")) {
+			snprintf(buffer_size_str, 8, "%u", (int) 0.5*2*sampling_rate/1000); /* 0.5 seconds for a live stream */
+		} else {
+			snprintf(buffer_size_str, 8, "%u", 6*2*sampling_rate/1000); /* 6 seconds for a remote MP3 file */
+		}
+		argv[argc++] = buffer_size_str;
+	} else if (strstr(filename, ".m3u")) {
+		argv[argc++] = "-z";
+		argv[argc++] = "-s";
+	} else {
+		argv[argc++] = "-s";
+		/* For a local file the fork() code tries /usr/bin first */
+		first = MPG_123;
+		second = LOCAL_MPG_123;
+	}
+	argv[argc++] = "-f";
+	argv[argc++] = "8192";
+	argv[argc++] = "--mono";
+	argv[argc++] = "-r";
+	argv[argc++] = sampling_rate_str;
+	if (strstr(filename, ".m3u")) {
+		argv[argc++] = "-@";
+	}
+	argv[argc++] = (char *) filename;
+	argv[argc] = NULL;
+
+	pid = ast_safe_spawn(first, argv, NULL, fds, ARRAY_LEN(fds), NULL, AST_SPAWN_PRIO_IF_HIGH);
+	if (pid < 0) {
+		pid = ast_safe_spawn(second, argv, NULL, fds, ARRAY_LEN(fds), NULL, AST_SPAWN_PRIO_IF_HIGH);
+	}
+	if (pid < 0) {
+		pid = ast_safe_spawn("mpg123", argv, NULL, fds, ARRAY_LEN(fds), NULL,
+			AST_SPAWN_PRIO_IF_HIGH | AST_SPAWN_SEARCH_PATH);
+	}
+	return pid;
+}
+
 static int mp3play(const char *filename, unsigned int sampling_rate, int fd)
 {
 	int res;
 	char sampling_rate_str[8];
 
-	res = ast_safe_fork(0);
+	res = mp3play_posix(filename, sampling_rate, fd);
+	if (res < 0) {
+		res = ast_safe_fork(0);
+	}
 	if (res < 0)
 		ast_log(LOG_WARNING, "Fork failed\n");
 	if (res) {

@@ -645,6 +645,44 @@ static struct ast_generator moh_file_stream = {
 	.write_format_change = moh_files_write_format_change,
 };
 
+/*!
+ * \internal
+ * \brief Start the player with ast_safe_spawn() (asterisk.conf use_posix_spawn)
+ *
+ * Set up as the fork() code in spawn_mp3() does it: stdout to the pipe,
+ * the other descriptors above stderr closed, the class directory, a process
+ * group of its own, and with -p normal priority.  The players are tried in
+ * the same order.
+ *
+ * \return pid of the player
+ * \retval -1 not started: use the fork() code
+ */
+static pid_t spawn_mp3_posix(struct mohclass *class, char **argv, int fd)
+{
+	int fds[] = { -1, fd, -1 };
+	unsigned int flags = AST_SPAWN_NEW_PGROUP | AST_SPAWN_PRIO_IF_HIGH;
+	const char *dir = NULL;
+	pid_t pid;
+
+	if (strncasecmp(class->dir, "http://", 7) && strcasecmp(class->dir, "nodir")) {
+		dir = class->dir;
+	}
+
+	if (ast_test_flag(class, MOH_CUSTOM)) {
+		return ast_safe_spawn(argv[0], argv, NULL, fds, ARRAY_LEN(fds), dir, flags);
+	}
+
+	pid = ast_safe_spawn(LOCAL_MPG_123, argv, NULL, fds, ARRAY_LEN(fds), dir, flags);
+	if (pid < 0) {
+		pid = ast_safe_spawn(MPG_123, argv, NULL, fds, ARRAY_LEN(fds), dir, flags);
+	}
+	if (pid < 0) {
+		pid = ast_safe_spawn("mpg123", argv, NULL, fds, ARRAY_LEN(fds), dir,
+			flags | AST_SPAWN_SEARCH_PATH);
+	}
+	return pid;
+}
+
 static int spawn_mp3(struct mohclass *class)
 {
 	int fds[2];
@@ -741,7 +779,10 @@ static int spawn_mp3(struct mohclass *class)
 	}
 
 	time(&class->start);
-	class->pid = ast_safe_fork(0);
+	class->pid = spawn_mp3_posix(class, argv, fds[1]);
+	if (class->pid < 0) {
+		class->pid = ast_safe_fork(0);
+	}
 	if (class->pid < 0) {
 		close(fds[0]);
 		close(fds[1]);
