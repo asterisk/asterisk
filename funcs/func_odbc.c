@@ -691,41 +691,46 @@ static int acf_odbc_write(struct ast_channel *chan, const char *cmd, char *s, co
 		SQLRowCount(stmt, &rows);
 		SQLCloseCursor(stmt);
 		SQLFreeHandle(SQL_HANDLE_STMT, stmt);
+		stmt = NULL;
 
 		if (rows != 0) {
 			status = "SUCCESS";
 
 		} else if (query->sql_insert) {
-			if (!transactional) {
+			if (transactional) {
+				/* Keep the fallback insert in the transaction that ran writesql. */
+				stmt = ast_odbc_direct_execute(obj, generic_execute, ast_str_buffer(insertbuf));
+			} else {
 				release_obj_or_dsn (&obj, &dsn);
+				for (dsn_num = 0; dsn_num < 5; dsn_num++) {
+					if (!ast_strlen_zero(query->writehandle[dsn_num])) {
+						if (transactional) {
+							/* This can only happen second time through or greater. */
+							ast_log(LOG_WARNING, "Transactions do not work well with multiple DSNs for 'writehandle'\n");
+						} else {
+							release_obj_or_dsn (&obj, &dsn);
+						}
+
+						if ((obj = ast_odbc_retrieve_transaction_obj(chan, query->writehandle[dsn_num]))) {
+							transactional = 1;
+						} else {
+							obj = get_odbc_obj(query->writehandle[dsn_num], &dsn);
+							transactional = 0;
+						}
+						if (obj) {
+							stmt = ast_odbc_direct_execute(obj, generic_execute, ast_str_buffer(insertbuf));
+						}
+					}
+					if (stmt) {
+						break;
+					}
+				}
 			}
-
-			for (transactional = 0, dsn_num = 0; dsn_num < 5; dsn_num++) {
-				if (!ast_strlen_zero(query->writehandle[dsn_num])) {
-					if (transactional) {
-						/* This can only happen second time through or greater. */
-						ast_log(LOG_WARNING, "Transactions do not work well with multiple DSNs for 'writehandle'\n");
-					} else {
-						release_obj_or_dsn (&obj, &dsn);
-					}
-
-					if ((obj = ast_odbc_retrieve_transaction_obj(chan, query->writehandle[dsn_num]))) {
-						transactional = 1;
-					} else {
-						obj = get_odbc_obj(query->writehandle[dsn_num], &dsn);
-						transactional = 0;
-					}
-					if (obj) {
-						stmt = ast_odbc_direct_execute(obj, generic_execute, ast_str_buffer(insertbuf));
-					}
-				}
-				if (stmt) {
-					status = "FAILOVER";
-					SQLRowCount(stmt, &rows);
-					SQLCloseCursor(stmt);
-					SQLFreeHandle(SQL_HANDLE_STMT, stmt);
-					break;
-				}
+			if (stmt) {
+				status = "FAILOVER";
+				SQLRowCount(stmt, &rows);
+				SQLCloseCursor(stmt);
+				SQLFreeHandle(SQL_HANDLE_STMT, stmt);
 			}
 		}
 	}
