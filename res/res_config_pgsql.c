@@ -39,6 +39,7 @@
 #include "asterisk/lock.h"
 #include "asterisk/utils.h"
 #include "asterisk/cli.h"
+#include "asterisk/test.h"
 
 AST_MUTEX_DEFINE_STATIC(pgsql_lock);
 AST_THREADSTORAGE(sql_buf);
@@ -388,6 +389,56 @@ static struct columns *find_column(struct tables *t, const char *colname)
 #define IS_SQL_LIKE_CLAUSE(x) ((x) && ast_ends_with(x, " LIKE"))
 #define ESCAPE_CLAUSE (USE_BACKSLASH_AS_STRING ? " ESCAPE '\\'" : " ESCAPE '\\\\'")
 
+/*! \brief Whether name can be used unquoted: a letter or '_', then letters, digits, '_' or '$' */
+static int pgsql_is_plain_identifier(const char *name, size_t len)
+{
+	size_t i;
+
+	if (!len || isdigit((unsigned char) name[0]) || name[0] == '$') {
+		return 0;
+	}
+
+	for (i = 0; i < len; i++) {
+		unsigned char c = name[i];
+
+		if (!isalnum(c) && c != '_' && c != '$' && !(c & 0x80)) {
+			return 0;
+		}
+	}
+
+	return 1;
+}
+
+/*!
+ * \brief Append a column name to an SQL statement, double-quoting it when needed.
+ *
+ * Names that are not valid unquoted, such as "100rel", are quoted. Other names
+ * are left alone so PostgreSQL keeps folding them to lower case. Anything after
+ * the first space, such as the operator in "name LIKE", is appended as is.
+ */
+static void pgsql_append_column(struct ast_str **buf, const char *name)
+{
+	size_t len;
+	size_t i;
+
+	name = S_OR(name, "");
+	len = strcspn(name, " ");
+
+	if (pgsql_is_plain_identifier(name, len)) {
+		ast_str_append(buf, 0, "%s", name);
+		return;
+	}
+
+	ast_str_append(buf, 0, "\"");
+	for (i = 0; i < len; i++) {
+		if (name[i] == '"') {
+			ast_str_append(buf, 0, "\"");
+		}
+		ast_str_append(buf, 0, "%c", name[i]);
+	}
+	ast_str_append(buf, 0, "\"%s", name + len);
+}
+
 static struct ast_variable *realtime_pgsql(const char *database, const char *tablename, const struct ast_variable *fields)
 {
 	RAII_VAR(PGresult *, result, NULL, PQclear);
@@ -452,7 +503,9 @@ static struct ast_variable *realtime_pgsql(const char *database, const char *tab
 		return NULL;
 	}
 
-	ast_str_set(&sql, 0, "SELECT * FROM %s WHERE %s%s '%s'%s", tablename, field->name, op, ast_str_buffer(escapebuf), escape);
+	ast_str_set(&sql, 0, "SELECT * FROM %s WHERE ", tablename);
+	pgsql_append_column(&sql, field->name);
+	ast_str_append(&sql, 0, "%s '%s'%s", op, ast_str_buffer(escapebuf), escape);
 	while ((field = field->next)) {
 		escape = "";
 		if (!strchr(field->name, ' ')) {
@@ -471,7 +524,9 @@ static struct ast_variable *realtime_pgsql(const char *database, const char *tab
 			return NULL;
 		}
 
-		ast_str_append(&sql, 0, " AND %s%s '%s'%s", field->name, op, ast_str_buffer(escapebuf), escape);
+		ast_str_append(&sql, 0, " AND ");
+		pgsql_append_column(&sql, field->name);
+		ast_str_append(&sql, 0, "%s '%s'%s", op, ast_str_buffer(escapebuf), escape);
 	}
 	ast_str_append(&sql, 0, " LIMIT 1");
 
@@ -601,7 +656,9 @@ static struct ast_config *realtime_multi_pgsql(const char *database, const char 
 		return NULL;
 	}
 
-	ast_str_set(&sql, 0, "SELECT * FROM %s WHERE %s%s '%s'%s", table, field->name, op, ast_str_buffer(escapebuf), escape);
+	ast_str_set(&sql, 0, "SELECT * FROM %s WHERE ", table);
+	pgsql_append_column(&sql, field->name);
+	ast_str_append(&sql, 0, "%s '%s'%s", op, ast_str_buffer(escapebuf), escape);
 	while ((field = field->next)) {
 		escape = "";
 		if (!strchr(field->name, ' ')) {
@@ -622,11 +679,14 @@ static struct ast_config *realtime_multi_pgsql(const char *database, const char 
 			return NULL;
 		}
 
-		ast_str_append(&sql, 0, " AND %s%s '%s'%s", field->name, op, ast_str_buffer(escapebuf), escape);
+		ast_str_append(&sql, 0, " AND ");
+		pgsql_append_column(&sql, field->name);
+		ast_str_append(&sql, 0, "%s '%s'%s", op, ast_str_buffer(escapebuf), escape);
 	}
 
 	if (initfield && order_multi_row_results_by_initial_column) {
-		ast_str_append(&sql, 0, " ORDER BY %s", initfield);
+		ast_str_append(&sql, 0, " ORDER BY ");
+		pgsql_append_column(&sql, initfield);
 	}
 
 	/* We now have our complete statement; Lets connect to the server and execute it. */
@@ -774,7 +834,9 @@ static int update_pgsql(const char *database, const char *tablename, const char 
 		release_table(table);
 		return -1;
 	}
-	ast_str_set(&sql, 0, "UPDATE %s SET %s = '%s'", tablename, field->name, ast_str_buffer(escapebuf));
+	ast_str_set(&sql, 0, "UPDATE %s SET ", tablename);
+	pgsql_append_column(&sql, field->name);
+	ast_str_append(&sql, 0, " = '%s'", ast_str_buffer(escapebuf));
 
 	while ((field = field->next)) {
 		if (!find_column(table, field->name)) {
@@ -790,7 +852,9 @@ static int update_pgsql(const char *database, const char *tablename, const char 
 			return -1;
 		}
 
-		ast_str_append(&sql, 0, ", %s = '%s'", field->name, ast_str_buffer(escapebuf));
+		ast_str_append(&sql, 0, ", ");
+		pgsql_append_column(&sql, field->name);
+		ast_str_append(&sql, 0, " = '%s'", ast_str_buffer(escapebuf));
 	}
 	release_table(table);
 
@@ -801,7 +865,9 @@ static int update_pgsql(const char *database, const char *tablename, const char 
 		return -1;
 	}
 
-	ast_str_append(&sql, 0, " WHERE %s = '%s'", keyfield, ast_str_buffer(escapebuf));
+	ast_str_append(&sql, 0, " WHERE ");
+	pgsql_append_column(&sql, keyfield);
+	ast_str_append(&sql, 0, " = '%s'", ast_str_buffer(escapebuf));
 
 	ast_debug(1, "PostgreSQL RealTime: Update SQL: %s\n", ast_str_buffer(sql));
 
@@ -901,7 +967,9 @@ static int update2_pgsql(const char *database, const char *tablename, const stru
 			release_table(table);
 			return -1;
 		}
-		ast_str_append(&where, 0, "%s %s='%s'", first ? "" : " AND", field->name, ast_str_buffer(escapebuf));
+		ast_str_append(&where, 0, "%s ", first ? "" : " AND");
+		pgsql_append_column(&where, field->name);
+		ast_str_append(&where, 0, "='%s'", ast_str_buffer(escapebuf));
 		first = 0;
 	}
 
@@ -934,7 +1002,9 @@ static int update2_pgsql(const char *database, const char *tablename, const stru
 			return -1;
 		}
 
-		ast_str_append(&sql, 0, "%s %s='%s'", first ? "" : ",", field->name, ast_str_buffer(escapebuf));
+		ast_str_append(&sql, 0, "%s ", first ? "" : ",");
+		pgsql_append_column(&sql, field->name);
+		ast_str_append(&sql, 0, "='%s'", ast_str_buffer(escapebuf));
 		first = 0;
 	}
 	release_table(table);
@@ -1012,13 +1082,13 @@ static int store_pgsql(const char *database, const char *table, const struct ast
 
 	/* Create the first part of the query using the first parameter/value pairs we just extracted
 	   If there is only 1 set, then we have our query. Otherwise, loop thru the list and concat */
-	ESCAPE_STRING(buf, field->name);
-	ast_str_set(&sql1, 0, "INSERT INTO %s (%s", table, ast_str_buffer(buf));
+	ast_str_set(&sql1, 0, "INSERT INTO %s (", table);
+	pgsql_append_column(&sql1, field->name);
 	ESCAPE_STRING(buf, field->value);
 	ast_str_set(&sql2, 0, ") VALUES ('%s'", ast_str_buffer(buf));
 	while ((field = field->next)) {
-		ESCAPE_STRING(buf, field->name);
-		ast_str_append(&sql1, 0, ", %s", ast_str_buffer(buf));
+		ast_str_append(&sql1, 0, ", ");
+		pgsql_append_column(&sql1, field->name);
 		ESCAPE_STRING(buf, field->value);
 		ast_str_append(&sql2, 0, ", '%s'", ast_str_buffer(buf));
 	}
@@ -1056,7 +1126,7 @@ static int destroy_pgsql(const char *database, const char *table, const char *ke
 	int numrows = 0;
 	int pgresult;
 	struct ast_str *sql = ast_str_thread_get(&sql_buf, 256);
-	struct ast_str *buf1 = ast_str_thread_get(&where_buf, 60), *buf2 = ast_str_thread_get(&escapebuf_buf, 60);
+	struct ast_str *buf2 = ast_str_thread_get(&escapebuf_buf, 60);
 	const struct ast_variable *field;
 
 	/*
@@ -1095,13 +1165,15 @@ static int destroy_pgsql(const char *database, const char *table, const char *ke
 	/* Create the first part of the query using the first parameter/value pairs we just extracted
 	   If there is only 1 set, then we have our query. Otherwise, loop thru the list and concat */
 
-	ESCAPE_STRING(buf1, keyfield);
 	ESCAPE_STRING(buf2, lookup);
-	ast_str_set(&sql, 0, "DELETE FROM %s WHERE %s = '%s'", table, ast_str_buffer(buf1), ast_str_buffer(buf2));
+	ast_str_set(&sql, 0, "DELETE FROM %s WHERE ", table);
+	pgsql_append_column(&sql, keyfield);
+	ast_str_append(&sql, 0, " = '%s'", ast_str_buffer(buf2));
 	for (field = fields; field; field = field->next) {
-		ESCAPE_STRING(buf1, field->name);
 		ESCAPE_STRING(buf2, field->value);
-		ast_str_append(&sql, 0, " AND %s = '%s'", ast_str_buffer(buf1), ast_str_buffer(buf2));
+		ast_str_append(&sql, 0, " AND ");
+		pgsql_append_column(&sql, field->name);
+		ast_str_append(&sql, 0, " = '%s'", ast_str_buffer(buf2));
 	}
 
 	ast_debug(1, "PostgreSQL RealTime: Delete SQL: %s\n", ast_str_buffer(sql));
@@ -1318,7 +1390,9 @@ static int require_pgsql(const char *database, const char *tablename, va_list ap
 					ast_free(sql);
 					continue;
 				}
-				ast_str_set(&sql, 0, "ALTER TABLE %s ADD COLUMN %s %s", tablename, elm, fieldtype);
+				ast_str_set(&sql, 0, "ALTER TABLE %s ADD COLUMN ", tablename);
+				pgsql_append_column(&sql, elm);
+				ast_str_append(&sql, 0, " %s", fieldtype);
 				ast_debug(1, "About to lock pgsql_lock (running alter on table '%s' to add column '%s')\n", tablename, elm);
 
 				ast_mutex_lock(&pgsql_lock);
@@ -1387,6 +1461,56 @@ static struct ast_config_engine pgsql_engine = {
 	.unload_func = unload_pgsql,
 };
 
+#ifdef TEST_FRAMEWORK
+AST_TEST_DEFINE(test_pgsql_append_column)
+{
+	static const struct {
+		const char *name;
+		const char *expected;
+	} cases[] = {
+		{ "webrtc", "webrtc" },
+		{ "MixedCase", "MixedCase" },
+		{ "_a1$", "_a1$" },
+		{ "100rel", "\"100rel\"" },
+		{ "100rel LIKE", "\"100rel\" LIKE" },
+		{ "name =", "name =" },
+		{ "a\"b", "\"a\"\"b\"" },
+	};
+	struct ast_str *buf;
+	int res = AST_TEST_PASS;
+	int i;
+
+	switch (cmd) {
+	case TEST_INIT:
+		info->name = "append_column";
+		info->category = "/res/res_config_pgsql/";
+		info->summary = "Column name quoting";
+		info->description = "Column names that are not valid unquoted are double-quoted.";
+		return AST_TEST_NOT_RUN;
+	case TEST_EXECUTE:
+		break;
+	}
+
+	buf = ast_str_create(32);
+	if (!buf) {
+		return AST_TEST_FAIL;
+	}
+
+	for (i = 0; i < ARRAY_LEN(cases); i++) {
+		ast_str_reset(buf);
+		pgsql_append_column(&buf, cases[i].name);
+		if (strcmp(ast_str_buffer(buf), cases[i].expected)) {
+			ast_test_status_update(test, "'%s': expected '%s', got '%s'\n",
+				cases[i].name, cases[i].expected, ast_str_buffer(buf));
+			res = AST_TEST_FAIL;
+		}
+	}
+
+	ast_free(buf);
+	return res;
+}
+#endif
+
 static int load_module(void)
 {
 	if(!parse_config(0))
@@ -1396,12 +1520,17 @@ static int load_module(void)
 
 	ast_cli_register_multiple(cli_realtime, ARRAY_LEN(cli_realtime));
 
+	AST_TEST_REGISTER(test_pgsql_append_column);
+
 	return 0;
 }
 
 static int unload_module(void)
 {
 	struct tables *table;
+
+	AST_TEST_UNREGISTER(test_pgsql_append_column);
+
 	/* Acquire control before doing anything to the module itself. */
 	ast_mutex_lock(&pgsql_lock);
 
