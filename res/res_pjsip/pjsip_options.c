@@ -555,6 +555,8 @@ struct sip_options_contact_callback_data {
 	unsigned int pending;
 	/*! \brief Transaction data for the resolve request */
 	pjsip_tx_data *resolve_tdata;
+	/*! \brief Host the resolve request was destined for, after its route set was applied */
+	char *target_host;
 	/*! \brief Endpoint used to create and send each target request */
 	struct ast_sip_endpoint *endpoint;
 	/*! \brief Transactions for all target OPTIONS requests in this batch */
@@ -606,7 +608,6 @@ static int sip_options_qualify_resolve_task(void *obj)
 
 	for (idx = 0; idx < task_data->count; ++idx) {
 		pjsip_tx_data *tdata;
-		pjsip_host_info target_dest;
 		pjsip_via_hdr *via;
 		pjsip_transaction *tsx = NULL;
 
@@ -618,12 +619,6 @@ static int sip_options_qualify_resolve_task(void *obj)
 
 		if (!ast_strlen_zero(batch->contact->outbound_proxy) &&
 			ast_sip_set_outbound_proxy(tdata, batch->contact->outbound_proxy)) {
-			pjsip_tx_data_dec_ref(tdata);
-			sip_options_queue_target_result(batch, UNAVAILABLE);
-			continue;
-		}
-
-		if (pjsip_get_request_dest(tdata, &target_dest) != PJ_SUCCESS) {
 			pjsip_tx_data_dec_ref(tdata);
 			sip_options_queue_target_result(batch, UNAVAILABLE);
 			continue;
@@ -649,9 +644,10 @@ static int sip_options_qualify_resolve_task(void *obj)
 		/*
 		 * PJPROJECT only sets dest_info.name when it does the resolution itself.
 		 * Set it here since TLS/WSS uses it for connection reuse and SNI/certificate
-		 * verification.
+		 * verification. The resolve request had the route set this request gets
+		 * when it is sent, so its destination host is this one's too.
 		 */
-		pj_strdup(tdata->pool, &tdata->dest_info.name, &target_dest.addr.host);
+		pj_strdup2(tdata->pool, &tdata->dest_info.name, batch->target_host);
 
 		via = pjsip_msg_find_hdr(tdata->msg, PJSIP_H_VIA, NULL);
 		if (via) {
@@ -1076,6 +1072,7 @@ static void sip_options_contact_callback_data_dtor(void *obj)
 	ao2_cleanup(contact_callback_data->contact);
 	ao2_cleanup(contact_callback_data->aor_options);
 	ao2_cleanup(contact_callback_data->endpoint);
+	ast_free(contact_callback_data->target_host);
 	/*
 	 * sip_options_qualify_resolve_cb should handle cleaning the resolve_tdata, but
 	 * keep this fallback just in case.
@@ -1299,6 +1296,14 @@ static int sip_options_qualify_contact(void *obj, void *arg, int flags)
 		return 0;
 	}
 
+	/*
+	 * Each OPTIONS has the outgoing request supplements run on it when it is
+	 * sent, and they can add to its route set: res_pjsip_path adds the Path of
+	 * a registered contact. Run them here as well, or the address resolved
+	 * below is not the one that route set leads to.
+	 */
+	ast_sip_run_outgoing_request_supplements(tdata, endpoint, contact);
+
 	contact_status = ast_res_pjsip_find_or_create_contact_status(contact);
 	if (!contact_status) {
 		ast_log(LOG_ERROR, "Unable to retrieve contact status information for contact %s on AOR %s\n",
@@ -1323,15 +1328,36 @@ static int sip_options_qualify_contact(void *obj, void *arg, int flags)
 	 * an independent OPTIONS for each returned transport/address/port tuple.
 	 * Keep the resolver-only tdata alive because its pool owns strings used
 	 * by the asynchronous resolver.
+	 *
+	 * pjsip_process_route_set is what PJSIP itself uses to pick the destination
+	 * when the request is sent, so a strict first route is handled the same way.
+	 * It rewrites the request to do so, which is fine as this one is never sent.
 	 */
-	if (pjsip_get_request_dest(tdata, &destination) != PJ_SUCCESS
+	if (pjsip_process_route_set(tdata, &destination) != PJ_SUCCESS
 		|| sip_options_apply_transport_to_destination(tdata, &destination)
 			!= PJ_SUCCESS) {
 		ast_log(LOG_ERROR, "Unable to resolve destination to qualify contact %s on AOR %s\n",
 			contact->uri, aor_options->name);
+		/*
+		 * A route set that cannot be used, such as one whose first hop does not
+		 * suit the endpoint's transport, would have failed the send. Count it
+		 * as the batch's one result so the contact does not keep a stale status.
+		 */
+		contact_callback_data->pending = 1;
+		sip_options_queue_target_result(contact_callback_data, UNAVAILABLE);
 		ao2_ref(contact_callback_data, -1);
 		return 0;
 	}
+
+	contact_callback_data->target_host = ast_malloc(destination.addr.host.slen + 1);
+	if (!contact_callback_data->target_host) {
+		contact_callback_data->pending = 1;
+		sip_options_queue_target_result(contact_callback_data, UNAVAILABLE);
+		ao2_ref(contact_callback_data, -1);
+		return 0;
+	}
+	ast_copy_pj_str(contact_callback_data->target_host, &destination.addr.host,
+		destination.addr.host.slen + 1);
 
 	pjsip_endpt_resolve(ast_sip_get_pjsip_endpoint(), tdata->pool, &destination,
 		contact_callback_data, sip_options_qualify_resolve_cb);

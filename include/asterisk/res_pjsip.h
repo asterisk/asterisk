@@ -2713,6 +2713,20 @@ int ast_sip_send_out_of_dialog_request_with_tsx(pjsip_tx_data *tdata,
 	void (*callback)(void *token, pjsip_event *e), pjsip_transaction **tsx);
 
 /*!
+ * \brief Run the outgoing request supplements on an out-of-dialog request
+ *
+ * The supplements run when an out-of-dialog request is sent, and may add to
+ * its route set (res_pjsip_path does). Code that has to know where a request
+ * will go before sending it can run them on a request of its own with this.
+ *
+ * \param tdata The request
+ * \param endpoint The endpoint the request is for
+ * \param contact The contact the request is for, or NULL
+ */
+void ast_sip_run_outgoing_request_supplements(pjsip_tx_data *tdata,
+	struct ast_sip_endpoint *endpoint, struct ast_sip_contact *contact);
+
+/*!
  * \brief General purpose method for creating a SIP response
  *
  * Its typical use would be to create responses for out of dialog
