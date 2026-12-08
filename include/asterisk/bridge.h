@@ -990,6 +990,8 @@ int ast_bridge_queue_action(struct ast_bridge *bridge, struct ast_frame *action)
  * \param bridge_channel Channel to optionally not pass frame to. (NULL to pass to everyone)
  * \param frame Frame to pass.
  *
+ * \note On entry, bridge is already locked.
+ *
  * \note This is intended to be called by bridge hooks and
  * bridge technologies.
  *
