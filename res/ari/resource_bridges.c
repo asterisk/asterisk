@@ -532,7 +532,9 @@ static void ari_bridges_play_new(const char **args_media,
 		return;
 	}
 
+	ast_bridge_lock(bridge);
 	ast_bridge_queue_everyone_else(bridge, NULL, &prog);
+	ast_bridge_unlock(bridge);
 
 	/* Give play_channel and control reference to the thread data */
 	thread_data = ast_calloc(1, sizeof(*thread_data));
