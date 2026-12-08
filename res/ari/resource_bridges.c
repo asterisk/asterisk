@@ -305,7 +305,7 @@ static void *bridge_channel_control_thread(void *data)
 	stasis_app_control_flush_queue(control);
 
 	if (bridge_id) {
-		stasis_app_bridge_playback_channel_control_remove(bridge_id, control);
+		stasis_app_bridge_playback_channel_remove(bridge_id, control);
 		ast_free(bridge_id);
 	}
 	stasis_forward_cancel(forward);
@@ -460,18 +460,28 @@ static void ari_bridges_play_new(const char **args_media,
 		} else if (bridge->num_channels == 1) {
 			struct ast_bridge_channel *bc = NULL;
 			bc = AST_LIST_FIRST(&bridge->channels);
-			if (bc) {
+			if (bc && bc->chan) {
+				ast_channel_lock(bc->chan);
 				channel_format = ast_channel_rawwriteformat(bc->chan);
 				if (channel_format) {
 					channel_format = ao2_bump(channel_format);
 				}
+				ast_channel_unlock(bc->chan);
 			}
 		} else {
 			struct ast_bridge_channel *bc = NULL;
 			unsigned int max_sample_rate = 0;
 			AST_LIST_TRAVERSE(&bridge->channels, bc, entry) {
-				struct ast_format *fmt = ast_channel_rawwriteformat(bc->chan);
-				max_sample_rate = MAX(ast_format_get_sample_rate(fmt), max_sample_rate);
+				struct ast_format *fmt;
+				if (!bc->chan) {
+					continue;
+				}
+				ast_channel_lock(bc->chan);
+				fmt = ast_channel_rawwriteformat(bc->chan);
+				if (fmt) {
+					max_sample_rate = MAX(ast_format_get_sample_rate(fmt), max_sample_rate);
+				}
+				ast_channel_unlock(bc->chan);
 			}
 			channel_format = ao2_bump(ast_format_cache_get_slin_by_rate(max_sample_rate));
 		}
@@ -523,11 +533,13 @@ static void ari_bridges_play_new(const char **args_media,
 			args_offset_ms, args_skipms, args_playback_id, response, bridge,
 			control, &json, &playback_url)) {
 		ao2_unlock(control);
+		stasis_app_control_flush_queue(control);
 		return;
 	}
 	ao2_unlock(control);
 
 	if (stasis_app_bridge_playback_channel_add(bridge, play_channel, control)) {
+		stasis_app_control_flush_queue(control);
 		ast_ari_response_alloc_failed(response);
 		return;
 	}
@@ -538,6 +550,7 @@ static void ari_bridges_play_new(const char **args_media,
 	thread_data = ast_calloc(1, sizeof(*thread_data));
 	if (!thread_data) {
 		stasis_app_bridge_playback_channel_remove((char *)bridge->uniqueid, control);
+		stasis_app_control_flush_queue(control);
 		ast_ari_response_alloc_failed(response);
 		return;
 	}
@@ -548,6 +561,7 @@ static void ari_bridges_play_new(const char **args_media,
 	thread_data->bridge_id = ast_strdup(bridge->uniqueid);
 	if (!thread_data->bridge_id) {
 		stasis_app_bridge_playback_channel_remove((char *)bridge->uniqueid, control);
+		stasis_app_control_flush_queue(control);
 		ast_ari_response_alloc_failed(response);
 		ast_free(thread_data);
 		return;
@@ -555,6 +569,7 @@ static void ari_bridges_play_new(const char **args_media,
 
 	if (ast_pthread_create_detached(&threadid, NULL, bridge_channel_control_thread, thread_data)) {
 		stasis_app_bridge_playback_channel_remove((char *)bridge->uniqueid, control);
+		stasis_app_control_flush_queue(control);
 		ast_free(thread_data->bridge_id);
 		ast_ari_response_alloc_failed(response);
 		ast_free(thread_data);
