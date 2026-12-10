@@ -235,6 +235,20 @@ struct timeval ast_tv(ast_time_t sec, ast_suseconds_t usec),
 )
 
 /*!
+ * \brief Returns the monotonic clock as a timeval. Use it to measure elapsed
+ * time: changes to the system time don't affect it.
+ */
+AST_INLINE_API(
+struct timeval ast_tvnow_monotonic(void),
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ast_tv(ts.tv_sec, ts.tv_nsec / 1000);
+}
+)
+
+/*!
  * \brief Returns a timeval structure corresponding to the
  * number of seconds in the double _td.
  *
