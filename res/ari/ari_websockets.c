@@ -78,6 +78,15 @@ struct ast_websocket_server *ast_ws_server;
 	"  \"message\": \"Message validation failed\""	\
 	"}"
 
+/*!
+ * \internal
+ * \brief Write a message to the session's websocket.
+ *
+ * \note The session must be locked when calling this function.
+ * The thread that handles the websocket releases it and sets
+ * session->ast_ws_session to NULL when the connection drops and
+ * it does that with the session locked.
+ */
 static int session_write(struct ari_ws_session *session, struct ast_json *message)
 {
 	RAII_VAR(char *, str, NULL, ast_json_free);
@@ -108,6 +117,13 @@ static int session_write(struct ari_ws_session *session, struct ast_json *messag
 	return 0;
 }
 
+/*!
+ * \internal
+ * \brief Write a message to the session's websocket or queue it
+ * if the websocket isn't there yet.
+ *
+ * \note The session must be locked when calling this function.
+ */
 static void session_send_or_queue(struct ari_ws_session *session,
 	struct ast_json *message, const char *msg_type, const char *app_name,
 	int debug_app)
@@ -132,10 +148,10 @@ static void session_send_or_queue(struct ari_ws_session *session,
 
 		if (ast_json_object_set(message, "asterisk_id",
 			ast_json_string_create(ast_eid_to_str(eid, sizeof(eid), &ast_eid_default)))) {
-			ao2_unlock(session);
 			ast_log(LOG_ERROR,
 				"%s: Failed to dispatch '%s' message from Stasis app '%s'; could not update message\n",
 				session->remote_addr, msg_type, app_name);
+			return;
 		}
 	}
 
@@ -189,8 +205,12 @@ static void session_send_app_event(struct ari_ws_session *session,
 	 * We don't want to use ari_websocket_send_event() here because
 	 * the app may be unregistered which will cause stasis_app_event_allowed
 	 * to return false.
+	 *
+	 * Not all of our callers have the session locked.
 	 */
+	ao2_lock(session);
 	session_send_or_queue(session, msg, event_type, app_name, debug_app);
+	ao2_unlock(session);
 	ast_json_unref(msg);
 }
 
@@ -198,6 +218,14 @@ static struct ast_json *session_read(struct ari_ws_session *session)
 {
 	RAII_VAR(struct ast_json *, message, NULL, ast_json_unref);
 
+	/*
+	 * This function is only called by the thread that handles the
+	 * websocket.  That's the only thread that sets or clears
+	 * session->ast_ws_session and it holds its own reference to the
+	 * websocket so the pointer can be used here without locking the
+	 * session.  We couldn't lock it anyway because nothing could be
+	 * sent on the websocket while we're waiting for input.
+	 */
 	if (!session || !session->ast_ws_session) {
 		return NULL;
 	}
@@ -290,8 +318,12 @@ void ari_handle_websocket(
 void ari_websocket_send_event(struct ari_ws_session *session,
 	const char *app_name, struct ast_json *message, int debug_app)
 {
-	char *remote_addr = session->ast_ws_session ? ast_sockaddr_stringify(
-			ast_websocket_remote_address(session->ast_ws_session)) : "";
+	/*
+	 * The session isn't locked yet so we can't use session->ast_ws_session
+	 * to get the remote address.  session->remote_addr is set when the
+	 * websocket connects and isn't freed until the session is destroyed.
+	 */
+	const char *remote_addr = S_OR(session->remote_addr, "");
 	const char *msg_type, *msg_application;
 	SCOPE_ENTER(4, "%s: Dispatching message from Stasis app '%s'\n", remote_addr, app_name);
 
@@ -724,8 +756,13 @@ static int session_update(struct ari_ws_session *ari_ws_session,
 	}
 
 	ast_websocket_ref(ast_ws_session);
-	ari_ws_session->ast_ws_session = ast_ws_session;
+	/*
+	 * Other threads check and use ari_ws_session->ast_ws_session with
+	 * the session locked so it must only be changed with the session
+	 * locked.
+	 */
 	ao2_lock(ari_ws_session);
+	ari_ws_session->ast_ws_session = ast_ws_session;
 	for (i = 0; i < AST_VECTOR_SIZE(&ari_ws_session->message_queue); i++) {
 		struct ast_json *msg = AST_VECTOR_GET(&ari_ws_session->message_queue, i);
 		session_write(ari_ws_session, msg);
@@ -859,6 +896,36 @@ static void websocket_established_cb(struct ast_websocket *ast_ws_session,
 	SCOPE_EXIT("%s: Websocket closed\n", remote_addr);
 }
 
+/*!
+ * \internal
+ * \brief Close the session's websocket if it has one.
+ *
+ * The thread that handles the websocket releases it and sets
+ * session->ast_ws_session to NULL when the connection drops so
+ * any other thread that needs to close the websocket has to check
+ * and use the pointer with the session locked.
+ *
+ * \param session The ARI websocket session
+ * \param reason  The websocket close status code
+ *
+ * \retval 1 if there was a websocket to close.
+ * \retval 0 if there wasn't.
+ */
+static int session_close_websocket(struct ari_ws_session *session,
+	uint16_t reason)
+{
+	SCOPED_AO2LOCK(lock, session);
+
+	if (!session->ast_ws_session) {
+		return 0;
+	}
+
+	ast_debug(3, "%s: Closing websocket\n", session->session_id);
+	ast_websocket_close(session->ast_ws_session, reason);
+
+	return 1;
+}
+
 static int session_shutdown_cb(void *obj, void *arg, int flags)
 {
 	struct ari_ws_session *session = obj;
@@ -888,10 +955,7 @@ static int session_shutdown_cb(void *obj, void *arg, int flags)
 	ao2_bump(session);
 	session->closing = 1;
 	session_cleanup(session);
-	if (session->ast_ws_session) {
-		ast_debug(3, "%s: Closing websocket\n", session->session_id);
-		ast_websocket_close(session->ast_ws_session, 1000);
-	} else if (session->thread) {
+	if (!session_close_websocket(session, 1000) && session->thread) {
 		ast_debug(3, "%s: Cancelling handler thread\n", session->session_id);
 		pthread_cancel(session->thread);
 	}
@@ -1045,8 +1109,10 @@ static void *outbound_session_handler_thread(void *obj)
 			session->connected = 0;
 			ast_websocket_close(astws, 1000);
 			/* Clean up the reference held by session_update() */
+			ao2_lock(session);
 			ast_websocket_unref(astws);
 			session->ast_ws_session = NULL;
+			ao2_unlock(session);
 			break;
 		}
 
@@ -1066,10 +1132,17 @@ static void *outbound_session_handler_thread(void *obj)
 		}
 
 		session->connected = 0;
-		ast_websocket_close(session->ast_ws_session, AST_WEBSOCKET_STATUS_GOING_AWAY);
-		/* Clean up the reference held by session_update() */
+		ast_websocket_close(astws, AST_WEBSOCKET_STATUS_GOING_AWAY);
+		/*
+		 * A stasis thread may be in the middle of writing an event
+		 * to the websocket.  It does that with the session locked
+		 * so we need to lock the session before we release the
+		 * reference held by session_update() and clear the pointer.
+		 */
+		ao2_lock(session);
 		ast_websocket_unref(session->ast_ws_session);
 		session->ast_ws_session = NULL;
+		ao2_unlock(session);
 		if (session->closing) {
 			ast_debug(3, "%s: Websocket closing RC: %d\n",
 				session->session_id, (int)ao2_ref(session, 0));
@@ -1183,10 +1256,7 @@ static enum session_apply_result outbound_session_apply_config(
 	if (what_changed & ARI_OWC_NEEDS_RECONNECT) {
 		ast_debug(2, "%s: Reconnect required\n", new_owc_id);
 		apply_result = SESSION_APPLY_RECONNECT_REQUIRED;
-		if (session->ast_ws_session) {
-			ast_debug(2, "%s: Closing websocket\n", new_owc_id);
-			ast_websocket_close(session->ast_ws_session, 1000);
-		}
+		session_close_websocket(session, 1000);
 	}
 
 	return apply_result;
@@ -1338,9 +1408,7 @@ static void *outbound_session_pc_close_thread(void *data)
 		(int)ao2_ref(session, 0));
 	usleep(STASIS_END_POST_WAIT_US);
 	session->closing = 1;
-	if (session->ast_ws_session) {
-		ast_websocket_close(session->ast_ws_session, 1000);
-	}
+	session_close_websocket(session, 1000);
 	ast_debug(3, "%s: Websocket closed RC: %d\n", session->session_id,
 		(int)ao2_ref(session, 0));
 	return NULL;
@@ -1508,10 +1576,7 @@ static void outbound_sessions_load(const char *name)
 					session->session_id);
 				session->closing = 1;
 				session_cleanup(session);
-				if (session->ast_ws_session) {
-					ast_debug(3, "%s: Closing websocket\n", session->session_id);
-					ast_websocket_close(session->ast_ws_session, 1000);
-				} else if (session->thread) {
+				if (!session_close_websocket(session, 1000) && session->thread) {
 					ast_debug(3, "%s: Cancelling handler thread\n", session->session_id);
 					pthread_cancel(session->thread);
 				}
