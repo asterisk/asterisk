@@ -1193,11 +1193,53 @@ char *ast_read_textfile(const char *file);
 
 struct ast_group_info;
 
-/*! \brief Split a group string into group and category, returning a default category if none is provided. */
+/*!
+ * \brief Split a group string into group and category, returning a default category if none is provided.
+ *
+ * \retval 0 on success
+ * \retval -1 the group or the category did not fit and was truncated
+ */
 int ast_app_group_split_group(const char *data, char *group, int group_max, char *category, int category_max);
+
+/*! \brief Remove channel assignments for the specified group
+ * \return Number of channels removed
+ * \retval -1 No group specified
+ * \retval 0 group@category was not found
+ */
+int ast_app_group_remove_all_channels(const char *group, const char *category);
 
 /*! \brief Set the group for a channel, splitting the provided data into group and category, if specified. */
 int ast_app_group_set_channel(struct ast_channel *chan, const char *data);
+
+/*!
+ * \brief Set a group variable for a group@category
+ *
+ * \param chan      channel (if any) that is setting the group variable (can be NULL)
+ * \param group     group to set the variable on (cannot be null)
+ * \param category  category to set the variable on (NULL or empty for no category)
+ * \param name      name of the variable to set (cannot be null)
+ * \param value     value of the variable to set (NULL sets an empty value)
+ *
+ * \retval 0 On success
+ * \retval -1 On failure (group@category not found)
+ * \retval -2 On failure (input validation error)
+ * \retval -3 On failure (out of memory, an existing value is left unchanged)
+ */
+int ast_app_group_set_var(struct ast_channel *chan, const char *group, const char *category, const char *name, const char *value);
+
+/*!
+ * \brief Get a group variable for a group@category
+ *
+ * \param group     group to get the variable from
+ * \param category  category to get the variable from
+ * \param name      name of the variable to get
+ *
+ * \return Allocated string containing variable contents
+ * \retval NULL On failure (variable in group@category not found)
+ *
+ * \post caller must ast_free() the returned value
+ */
+char *ast_app_group_get_var(const char *group, const char *category, const char *name);
 
 /*! \brief Get the current channel count of the specified group and category. */
 int ast_app_group_get_count(const char *group, const char *category);
@@ -1208,8 +1250,38 @@ int ast_app_group_match_get_count(const char *groupmatch, const char *category);
 /*! \brief Discard all group counting for a channel */
 int ast_app_group_discard(struct ast_channel *chan);
 
-/*! \brief Update all group counting for a channel to a new one */
+/*! \brief Update all group counting for a channel to a new one
+ *
+ * Used when \a oldchan is masqueraded into \a newchan.  The group assignments of
+ * \a oldchan move to \a newchan and replace the ones \a newchan had, except for the
+ * assignments of \a newchan marked with AST_GROUP_INHERIT_MASQUERADE.  Those are kept,
+ * and take precedence over an assignment of \a oldchan in the same category.
+ *
+ * \note Call this after the masquerade has swapped the names and uniqueids of the
+ * channels, the GroupChannelAdd and GroupChannelRemove events depend on it.
+ */
 int ast_app_group_update(struct ast_channel *oldchan, struct ast_channel *newchan);
+
+/*! \brief Inherit flags of a group assignment */
+enum ast_group_inherit_flags {
+	/*! Keep the assignment when another channel is masqueraded into this channel */
+	AST_GROUP_INHERIT_MASQUERADE = (1 << 0),
+};
+
+/*!
+ * \brief Set the inherit flags of a channel's group assignment
+ *
+ * \param chan      channel that is a member of the group
+ * \param group     group of the assignment (required)
+ * \param category  category of the assignment (NULL or empty for no category)
+ * \param flags     enum ast_group_inherit_flags, 0 to clear them
+ *
+ * The flags belong to the assignment, so they are gone once the channel leaves the group.
+ *
+ * \retval 0 on success
+ * \retval -1 the channel is not a member of group@category
+ */
+int ast_app_group_set_inherit(struct ast_channel *chan, const char *group, const char *category, unsigned int flags);
 
 /*! \brief Write Lock the group count list */
 int ast_app_group_list_wrlock(void);
@@ -1222,6 +1294,44 @@ struct ast_group_info *ast_app_group_list_head(void);
 
 /*! \brief Unlock the group count list */
 int ast_app_group_list_unlock(void);
+
+/*!
+ * \brief Get the \ref stasis topic for channel group messages
+ *
+ * The messages published to it are of the types below.  Their data is an
+ * \ref ast_json_payload with the strings "group" and "category", for the channel
+ * and group variable messages also "channel" and "uniqueid" (both "none" when a
+ * group variable was not set by a channel), and for the group variable message
+ * also "variable" and "value".
+ *
+ * \return The topic structure for channel group messages
+ * \retval NULL if it has not been allocated
+ */
+struct stasis_topic *ast_app_group_topic(void);
+
+/*! \brief Message type for a group@category that got its first channel */
+struct stasis_message_type *ast_app_group_create_type(void);
+
+/*! \brief Message type for a group@category that lost its last channel */
+struct stasis_message_type *ast_app_group_destroy_type(void);
+
+/*! \brief Message type for a channel that joined a group@category */
+struct stasis_message_type *ast_app_group_channel_add_type(void);
+
+/*! \brief Message type for a channel that left a group@category */
+struct stasis_message_type *ast_app_group_channel_remove_type(void);
+
+/*! \brief Message type for a group variable that was set */
+struct stasis_message_type *ast_app_group_var_set_type(void);
+
+/*! \brief Read Lock the group meta list */
+int ast_app_group_meta_rdlock(void);
+
+/*! \brief Get the head of the group meta list */
+struct ast_group_meta *ast_app_group_meta_head(void);
+
+/*! \brief Unlock the group meta list */
+int ast_app_group_meta_unlock(void);
 
 /*!
   \brief Define an application argument
