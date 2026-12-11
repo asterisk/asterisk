@@ -492,6 +492,11 @@ static int __ssl_setup(struct ast_tls_config *cfg, int client,
 			"to the SSL BEAST attack. Please upgrade to OpenSSL 1.0.1 or later\n");
 #endif
 
+	/* Disable TLS renegotiation on server contexts. */
+    if (!client) {
+        ssl_opts |= SSL_OP_NO_RENEGOTIATION;
+    }
+	
 	SSL_CTX_set_options(cfg->ssl_ctx, ssl_opts);
 
 	SSL_CTX_set_verify(cfg->ssl_ctx,
