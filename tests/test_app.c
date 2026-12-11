@@ -560,10 +560,17 @@ AST_TEST_DEFINE(app_group_set_channel)
 			"This tests that setting a channel's group to the group it is already in\n"
 			"keeps the group variables, that moving a channel to another group in the\n"
 			"same category releases the old group, that unsetting a group without\n"
-			"a category works, and that a group that is too long is refused.";
+			"a category works, and that a group that is too long or has no channel\n"
+			"is refused.";
 		return AST_TEST_NOT_RUN;
 	case TEST_EXECUTE:
 		break;
+	}
+
+	if (ast_app_group_set_channel(NULL, "setgrp@setcat") != -1
+		|| ast_app_group_get_count("setgrp", "setcat")) {
+		ast_test_status_update(test, "ast_app_group_set_channel() accepted a NULL channel\n");
+		return AST_TEST_FAIL;
 	}
 
 	if (!(chan = ast_channel_alloc(0, AST_STATE_DOWN, NULL, NULL, NULL,

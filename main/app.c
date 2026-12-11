@@ -2614,6 +2614,11 @@ int ast_app_group_set_channel(struct ast_channel *chan, const char *data)
 	char group[AST_MAX_GROUP_LEN] = "", category[AST_MAX_CATEGORY_LEN] = "";
 	struct ast_group_info *gi = NULL;
 
+	if (!chan) {
+		ast_log(LOG_WARNING, "Group '%s' not set, no channel was provided\n", S_OR(data, ""));
+		return -1;
+	}
+
 	if (ast_app_group_split_group(data, group, sizeof(group), category, sizeof(category))) {
 		ast_log(LOG_WARNING, "<%s> Group '%s' not set, a group is limited to %d and a category to %d characters\n",
 			ast_channel_name(chan), S_OR(data, ""), AST_MAX_GROUP_LEN - 1, AST_MAX_CATEGORY_LEN - 1);
