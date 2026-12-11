@@ -695,13 +695,22 @@ int stasis_app_bridge_moh_stop(struct ast_bridge *bridge)
 	return 0;
 }
 
-/*! Removes the bridge to playback channel link */
-static void remove_bridge_playback(char *bridge_id)
+/*! Unlinks the bridge playback wrapper only if channel_id matches (or is NULL) */
+static void unlink_bridge_playback_if_matches(const char *bridge_id,
+	const char *channel_id)
 {
 	struct stasis_app_bridge_channel_wrapper *wrapper;
 	struct stasis_app_control *control;
 
-	wrapper = ao2_find(app_bridges_playback, bridge_id, OBJ_SEARCH_KEY | OBJ_UNLINK);
+	ao2_lock(app_bridges_playback);
+	wrapper = ao2_find(app_bridges_playback, bridge_id, OBJ_SEARCH_KEY | OBJ_NOLOCK);
+	if (wrapper && (!channel_id || !strcmp(wrapper->channel_id, channel_id))) {
+		ao2_unlink_flags(app_bridges_playback, wrapper, OBJ_NOLOCK);
+	} else {
+		ao2_cleanup(wrapper);
+		wrapper = NULL;
+	}
+	ao2_unlock(app_bridges_playback);
 
 	if (wrapper) {
 		control = stasis_app_control_find_by_channel_id(wrapper->channel_id);
@@ -711,7 +720,13 @@ static void remove_bridge_playback(char *bridge_id)
 		}
 		ao2_ref(wrapper, -1);
 	}
-	ast_free(bridge_id);
+}
+
+/*! Removes the bridge to playback channel link */
+static void remove_bridge_playback(struct stasis_app_bridge_channel_wrapper *wrapper)
+{
+	unlink_bridge_playback_if_matches(wrapper->bridge_id, wrapper->channel_id);
+	ao2_ref(wrapper, -1);
 }
 
 void stasis_app_bridge_playback_channel_control_remove(const char *bridge_id,
@@ -723,16 +738,16 @@ void stasis_app_bridge_playback_channel_control_remove(const char *bridge_id,
 
 static void playback_after_bridge_cb_failed(enum ast_bridge_after_cb_reason reason, void *data)
 {
-	char *bridge_id = data;
+	struct stasis_app_bridge_channel_wrapper *wrapper = data;
 
-	remove_bridge_playback(bridge_id);
+	remove_bridge_playback(wrapper);
 }
 
 static void playback_after_bridge_cb(struct ast_channel *chan, void *data)
 {
-	char *bridge_id = data;
+	struct stasis_app_bridge_channel_wrapper *wrapper = data;
 
-	remove_bridge_playback(bridge_id);
+	remove_bridge_playback(wrapper);
 }
 
 int stasis_app_bridge_playback_channel_add(struct ast_bridge *bridge,
@@ -740,17 +755,6 @@ int stasis_app_bridge_playback_channel_add(struct ast_bridge *bridge,
 	struct stasis_app_control *control)
 {
 	RAII_VAR(struct stasis_app_bridge_channel_wrapper *, new_wrapper, NULL, ao2_cleanup);
-	char *bridge_id = ast_strdup(bridge->uniqueid);
-
-	if (!bridge_id) {
-		return -1;
-	}
-
-	if (ast_bridge_set_after_callback(chan,
-		playback_after_bridge_cb, playback_after_bridge_cb_failed, bridge_id)) {
-		ast_free(bridge_id);
-		return -1;
-	}
 
 	new_wrapper = ao2_alloc_options(sizeof(*new_wrapper),
 		stasis_app_bridge_channel_wrapper_destructor, AO2_ALLOC_OPT_LOCK_NOLOCK);
@@ -765,27 +769,34 @@ int stasis_app_bridge_playback_channel_add(struct ast_bridge *bridge,
 	ast_string_field_set(new_wrapper, bridge_id, bridge->uniqueid);
 	ast_string_field_set(new_wrapper, channel_id, ast_channel_uniqueid(chan));
 
-	if (!ao2_link(app_bridges_playback, new_wrapper)) {
+	if (!ao2_link(app_controls, control)) {
 		return -1;
 	}
 
-	ao2_link(app_controls, control);
+	if (!ao2_link(app_bridges_playback, new_wrapper)) {
+		ao2_unlink(app_controls, control);
+		return -1;
+	}
+
+	ao2_ref(new_wrapper, +1);
+	if (ast_bridge_set_after_callback(chan,
+		playback_after_bridge_cb, playback_after_bridge_cb_failed, new_wrapper)) {
+		unlink_bridge_playback_if_matches(new_wrapper->bridge_id, new_wrapper->channel_id);
+		ao2_unlink(app_controls, control);
+		ao2_ref(new_wrapper, -1);
+		return -1;
+	}
+
 	return 0;
 }
 
 void stasis_app_bridge_playback_channel_remove(char *bridge_id,
 	struct stasis_app_control *control)
 {
-	struct stasis_app_bridge_channel_wrapper *wrapper;
-
-	wrapper = ao2_find(app_bridges_playback, bridge_id, OBJ_SEARCH_KEY | OBJ_UNLINK);
-	if (wrapper) {
-		/* If wrapper is not found, then that means the after bridge callback has been
-		 * called or is in progress. No need to unlink the control here since that has
-		 * been done or is about to be done in the after bridge callback
-		 */
+	unlink_bridge_playback_if_matches(bridge_id,
+		control ? stasis_app_control_get_channel_id(control) : NULL);
+	if (control) {
 		stasis_app_bridge_playback_channel_control_remove(bridge_id, control);
-		ao2_ref(wrapper, -1);
 	}
 }
 
@@ -800,6 +811,9 @@ struct ast_channel *stasis_app_bridge_playback_channel_find(struct ast_bridge *b
 	}
 
 	chan = ast_channel_get_by_name(playback_wrapper->channel_id);
+	if (!chan) {
+		unlink_bridge_playback_if_matches(playback_wrapper->bridge_id, playback_wrapper->channel_id);
+	}
 	ao2_ref(playback_wrapper, -1);
 	return chan;
 }
