@@ -50,6 +50,7 @@
 #include "asterisk/musiconhold.h"
 #include "asterisk/callerid.h"
 #include "asterisk/utils.h"
+#include "asterisk/conversions.h"
 #include "asterisk/app.h"
 #include "asterisk/causes.h"
 #include "asterisk/rtp_engine.h"
@@ -168,6 +169,8 @@
 					<argument name="mfwink" />
 					<argument name="sfprogress" />
 					<argument name="sfwink" />
+					<argument name="dtmfduration" />
+					<argument name="dtmfinbetween" />
 					<para>Send the specified DTMF strings <emphasis>after</emphasis> the called
 					party has answered, but before the call gets bridged.  The
 					<replaceable>called</replaceable> DTMF string is sent to the called party, and the
@@ -185,6 +188,17 @@
 					If <replaceable>sfwink</replaceable> is specified, its SF is sent
 					to the called party immediately after receiving a <literal>WINK</literal> message.</para>
 					<para>See <literal>SendSF</literal> for valid digits.</para>
+					<para>If <replaceable>dtmfduration</replaceable> is specified, the default DTMF duration (100 ms)
+					for sending DTMF on answer, progress, etc. is overridden to this value. The minimum duration
+					is 100 ms and any value less than this will use the default duration.
+					If <replaceable>dtmfinbetween</replaceable> is specified, the default interdigit interval between sent
+					DTMF digits (250 ms) is overridden to this value. The minimum interval is 1 ms; specifying
+					0 will use the default interval.
+					If your destination supports receiving DTMF faster than the default sending rate, you can
+					set this option to speed up the DTMF transmission significantly. If transmitting inband,
+					the duration should not be lower than about 40 ms. However, if digits are being sent out
+					of band (e.g. over an IAX2 trunk, using RFC 2833, etc.), both values can be set very low
+					since the normal DSP limitations for detecting DTMF will not apply.</para>
 				</option>
 				<option name="E">
 					<para>Enable echoing of sent MF or SF digits back to caller (e.g. "hearpulsing").
@@ -1270,6 +1284,7 @@ static struct ast_channel *wait_for_answer(struct ast_channel *in,
 	const struct cause_args *num_in, int *result, char *dtmf_progress,
 	char *mf_progress, char *mf_wink,
 	char *sf_progress, char *sf_wink,
+	int dtmf_duration, int dtmf_inbetween,
 	const int hearpulsing,
 	const int ignore_cc,
 	struct ast_party_id *forced_clid, struct ast_party_id *stored_clid,
@@ -1658,7 +1673,7 @@ static struct ast_channel *wait_for_answer(struct ast_channel *in,
 								"Sending DTMF '%s' to the called party as result of "
 								"receiving a PROGRESS message.\n",
 								dtmf_progress);
-							res |= ast_dtmf_stream(c, in, dtmf_progress, 250, 0);
+							res |= ast_dtmf_stream(c, in, dtmf_progress, dtmf_inbetween ? dtmf_inbetween : 250, dtmf_duration ? dtmf_duration : 0);
 						}
 						if (res) {
 							ast_log(LOG_WARNING, "Called channel %s hung up post-progress before all digits could be sent\n", ast_channel_name(c));
@@ -2410,6 +2425,7 @@ static int dial_exec_full(struct ast_channel *chan, const char *data, struct ast
 	char *dtmfcalled = NULL, *dtmfcalling = NULL, *dtmf_progress = NULL;
 	char *mf_progress = NULL, *mf_wink = NULL;
 	char *sf_progress = NULL, *sf_wink = NULL;
+	int dtmf_duration = 0, dtmf_inbetween = 0;
 	struct privacy_args pa = {
 		.sentringing = 0,
 		.privdb_val = 0,
@@ -2546,13 +2562,25 @@ static int dial_exec_full(struct ast_channel *chan, const char *data, struct ast
 	}
 
 	if (ast_test_flag64(&opts, OPT_SENDDTMF) && !ast_strlen_zero(opt_args[OPT_ARG_SENDDTMF])) {
-		sf_wink = opt_args[OPT_ARG_SENDDTMF];
-		dtmfcalled = strsep(&sf_wink, ":");
-		dtmfcalling = strsep(&sf_wink, ":");
-		dtmf_progress = strsep(&sf_wink, ":");
-		mf_progress = strsep(&sf_wink, ":");
-		mf_wink = strsep(&sf_wink, ":");
-		sf_progress = strsep(&sf_wink, ":");
+		char *next, *tmp;
+		next = opt_args[OPT_ARG_SENDDTMF];
+		dtmfcalled = strsep(&next, ":");
+		dtmfcalling = strsep(&next, ":");
+		dtmf_progress = strsep(&next, ":");
+		mf_progress = strsep(&next, ":");
+		mf_wink = strsep(&next, ":");
+		sf_progress = strsep(&next, ":");
+		sf_wink = strsep(&next, ":");
+		tmp = strsep(&next, ":");
+		if (!ast_strlen_zero(tmp) && (ast_str_to_int(tmp, &dtmf_duration) || dtmf_duration < 0)) {
+			ast_log(LOG_WARNING, "Invalid DTMF duration %s\n", tmp);
+			dtmf_duration = 0;
+		}
+		tmp = next;
+		if (!ast_strlen_zero(tmp) && (ast_str_to_int(tmp, &dtmf_inbetween) || dtmf_inbetween < 0)) {
+			ast_log(LOG_WARNING, "Invalid DTMF interdigit interval %s\n", tmp);
+			dtmf_inbetween = 0;
+		}
 	}
 
 	if (ast_test_flag64(&opts, OPT_DURATION_LIMIT) && !ast_strlen_zero(opt_args[OPT_ARG_DURATION_LIMIT])) {
@@ -3081,7 +3109,7 @@ static int dial_exec_full(struct ast_channel *chan, const char *data, struct ast
 	}
 
 	peer = wait_for_answer(chan, &out_chans, &to_answer, &to_progress, peerflags, opt_args, &pa, &num, &result,
-		dtmf_progress, mf_progress, mf_wink, sf_progress, sf_wink,
+		dtmf_progress, mf_progress, mf_wink, sf_progress, sf_wink, dtmf_duration, dtmf_inbetween,
 		(ast_test_flag64(&opts, OPT_HEARPULSING) ? 1 : 0),
 		ignore_cc, &forced_clid, &stored_clid, &config);
 
@@ -3482,11 +3510,11 @@ static int dial_exec_full(struct ast_channel *chan, const char *data, struct ast
 			}
 			if (!ast_strlen_zero(dtmfcalled)) {
 				ast_verb(3, "Sending DTMF '%s' to the called party.\n", dtmfcalled);
-				res = ast_dtmf_stream(peer, chan, dtmfcalled, 250, 0);
+				res = ast_dtmf_stream(peer, chan, dtmfcalled, dtmf_inbetween ? dtmf_inbetween : 250, dtmf_duration ? dtmf_duration : 0);
 			}
 			if (!ast_strlen_zero(dtmfcalling)) {
 				ast_verb(3, "Sending DTMF '%s' to the calling party.\n", dtmfcalling);
-				res = ast_dtmf_stream(chan, peer, dtmfcalling, 250, 0);
+				res = ast_dtmf_stream(chan, peer, dtmfcalling, dtmf_inbetween ? dtmf_inbetween : 250, dtmf_duration ? dtmf_duration : 0);
 			}
 		}
 
