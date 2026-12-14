@@ -4342,6 +4342,8 @@ static enum agi_result run_agi(struct ast_channel *chan, char *request, AGI *agi
 			}
 		}
 		ms = -1;
+		/* So an interrupted wait can be told apart below */
+		errno = 0;
 		if (dead || in_intercept) {
 			c = ast_waitfor_nandfds(&chan, 0, &agi->ctrl, 1, NULL, &outfd, &ms);
 		} else if (!ast_check_hangup(chan)) {
@@ -4399,8 +4401,10 @@ static enum agi_result run_agi(struct ast_channel *chan, char *request, AGI *agi
 			if (!buf[0]) {
 				/* Program terminated */
 				ast_verb(3, "<%s>AGI Script %s completed, returning %d\n", ast_channel_name(chan), request, returnstatus);
-				if (pid > 0)
-					waitpid(pid, status, 0);
+				if (pid > 0) {
+					while (waitpid(pid, status, 0) < 0 && errno == EINTR) {
+					}
+				}
 				/* No need to kill the pid anymore, since they closed us */
 				pid = -1;
 				break;
@@ -4431,6 +4435,12 @@ static enum agi_result run_agi(struct ast_channel *chan, char *request, AGI *agi
 			default:
 				break;
 			}
+		} else if (errno == EINTR) {
+			/*
+			 * Interrupted by a signal, for example SIGCHLD from a program
+			 * started by another channel.  Not a failure: wait again.
+			 */
+			continue;
 		} else {
 			if (--retry <= 0) {
 				ast_log(LOG_WARNING, "No channel, no fd?\n");
