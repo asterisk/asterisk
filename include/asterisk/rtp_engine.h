@@ -2047,6 +2047,15 @@ int ast_rtp_codecs_payload_set_rx_sample_rate(struct ast_rtp_codecs *codecs, int
 int ast_rtp_codecs_payload_code_tx(struct ast_rtp_codecs *codecs, int asterisk_format, const struct ast_format *format, int code);
 
 /*!
+ * \brief Helper function to populate the tx mapped payload types with static RTP payload mappings from format capabilities
+ * \param codecs Codecs structure to populate
+ * \param rtp The RTP instance
+ * \param caps The formats to add
+ * \note This function MUST be called prior to using ast_rtp_codecs_payloads_set_rtpmap_type to populate dynamic RTP payload mappings
+ */
+void ast_rtp_codecs_payloads_tx_set_from_caps(struct ast_rtp_codecs *codecs, struct ast_rtp_instance *rtp, struct ast_format_cap *caps);
+
+/*!
  * \brief Retrieve a tx mapped payload type based on whether it is an Asterisk format and the code
  * \since 22.0.0
  *
