@@ -2139,6 +2139,49 @@ int ast_rtp_codecs_payload_set_rx_sample_rate(struct ast_rtp_codecs *codecs, int
 	return rtp_codecs_assign_payload_code_rx(codecs, 1, format, code, 0, sample_rate);
 }
 
+void ast_rtp_codecs_payloads_tx_set_from_caps(struct ast_rtp_codecs *codecs, struct ast_rtp_instance *rtp, struct ast_format_cap *caps)
+{
+	size_t i;
+	int payloads[AST_RTP_PT_LAST_STATIC + 1] = { 0 };
+
+	/* This helper function addresses a behavior change introduced in
+	 * commit 055031dfcb669cb84684565db7a1fdc7073d6d79.
+	 *
+	 * ast_rtp_codecs_payload_code_tx_sample_rate now
+	 * returns -1 instead of the payload number if there are payloads
+	 * registered in the codecs->payload_mapping_tx vector.
+	 *
+	 * For channel drivers that use RTP and register dynamic RTP payload mappings,
+	 * this means if static RTP payload mappings are also not explicitly registered,
+	 * RTP will fail later because -1 will be returned.
+	 *
+	 * Hence, here we take all the formats for a channel
+	 * and ensure that the corresponding mappings are registered,
+	 * and this MUST be done before any codecs are registered. */
+
+	for (i = 0; i < ast_format_cap_count(caps); i++) {
+		int payload;
+		struct ast_format *format = ast_format_cap_get_format(caps, i);
+		payload = ast_rtp_codecs_payload_code_tx(codecs, 1, format, 0);
+		/* Check based on ast_rtp_codecs_payload_code_tx_sample_rate.
+		 * Because ast_rtp_codecs_payload_code_tx_sample_rate will return -1
+		 * once any codecs are registered, we need to check for existence
+		 * for all formats first, and then subsequently register them.
+		 *
+		 * Obviously, all this needs to be done BEFORE any dynamic codecs are registered, too. */
+		if (payload >= 0 && payload <= AST_RTP_PT_LAST_STATIC) {
+			payloads[payload] = 1;
+		}
+		ao2_ref(format, -1);
+	}
+	for (i = 0; i <= AST_RTP_PT_LAST_STATIC; i++) {
+		if (payloads[i]) {
+			/* There's no looking back now... */
+			ast_rtp_codecs_payloads_set_m_type(codecs, rtp, i);
+		}
+	}
+}
+
 int ast_rtp_codecs_payload_code_tx_sample_rate(struct ast_rtp_codecs *codecs, int asterisk_format, const struct ast_format *format, int code, unsigned int sample_rate)
 {
 	struct ast_rtp_payload_type *type;
