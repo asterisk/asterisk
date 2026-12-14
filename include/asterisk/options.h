@@ -100,7 +100,7 @@ enum ast_option_flags {
 	/*! Generic PLC */
 	AST_OPT_FLAG_GENERIC_PLC = (1 << 30),
 	/*! Generic PLC onm equal codecs */
-	AST_OPT_FLAG_GENERIC_PLC_ON_EQUAL_CODECS = (1 << 31),
+	AST_OPT_FLAG_GENERIC_PLC_ON_EQUAL_CODECS = (1ULL << 31),
 	/*!
 	 * ast_options is now an ast_flags64 structure so if you add more
 	 * options, make sure to use (1ULL << <bits>) to ensure that the
