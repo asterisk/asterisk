@@ -24,6 +24,7 @@
 #define _ASTERISK_OPTIONS_H
 
 #include "asterisk/autoconfig.h"
+#include "asterisk/compiler.h"
 
 #if defined(__cplusplus) || defined(c_plusplus)
 extern "C" {
@@ -59,8 +60,12 @@ enum ast_option_flags {
 	AST_OPT_FLAG_FULLY_BOOTED = (1 << 9),
 	/*! Trascode via signed linear */
 	AST_OPT_FLAG_TRANSCODE_VIA_SLIN = (1 << 10),
-	/*! Invoke the stdexten using the legacy macro method. */
-	AST_OPT_FLAG_STDEXTEN_MACRO = (1 << 11),
+	/*!
+	 * Invoke the stdexten using the legacy macro method.
+	 *
+	 * \deprecated This flag has had no effect since Asterisk 21
+	 */
+	AST_OPT_FLAG_STDEXTEN_MACRO attribute_deprecated = (1 << 11),
 	/*! Dump core on a seg fault */
 	AST_OPT_FLAG_DUMP_CORE = (1 << 12),
 	/*! Cache sound files */
