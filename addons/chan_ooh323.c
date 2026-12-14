@@ -4651,6 +4651,8 @@ int configure_local_rtp(struct ooh323_pvt *p, ooCallData *call)
 		if (p->cap) {
 			ast_rtp_codecs_set_framing(ast_rtp_instance_get_codecs(p->rtp),
 				ast_format_cap_get_framing(p->cap));
+			/* Must be done before any calls to ast_rtp_codecs_payloads_set_rtpmap_type */
+			ast_rtp_codecs_payloads_tx_set_from_caps(ast_rtp_instance_get_codecs(p->rtp), p->rtp, p->cap);
 		}
 		if (p->nat) {
 			ast_rtp_instance_set_prop(p->rtp, AST_RTP_PROPERTY_NAT, 1);
