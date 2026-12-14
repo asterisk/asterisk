@@ -717,29 +717,38 @@ static int handle_timeout_trip(struct ast_dial *dial, struct timeval start)
 	struct ast_dial_channel *channel = NULL;
 	int diff = ast_tvdiff_ms(ast_tvnow(), start), lowest_timeout = -1, new_timeout = -1;
 
-	/* If there is no difference yet return the dial timeout so we can go again, we were likely interrupted */
-	if (!diff) {
-		return dial->timeout;
-	}
-
 	/* If the global dial timeout tripped switch the state to timeout so our channel loop will drop every channel */
-	if (diff >= dial->timeout) {
+	if (dial->timeout >= 0 && diff >= dial->timeout) {
 		set_state(dial, AST_DIAL_RESULT_TIMEOUT);
 		new_timeout = 0;
 	}
 
-	/* Go through dropping out channels that have met their timeout */
+	/*
+	 * Go through dropping out channels that have met their timeout.  A
+	 * timeout of -1 means none.  We can also get here when a signal
+	 * interrupted the wait, before any timeout.
+	 */
 	AST_LIST_TRAVERSE(&dial->channels, channel, list) {
-		if (dial->state == AST_DIAL_RESULT_TIMEOUT || diff >= channel->timeout) {
+		/* Already hung up */
+		if (!channel->owner) {
+			continue;
+		}
+		if (dial->state == AST_DIAL_RESULT_TIMEOUT || (channel->timeout >= 0 && diff >= channel->timeout)) {
 			ast_channel_lock(channel->owner);
 			ast_channel_hangupcause_set(channel->owner, AST_CAUSE_NO_ANSWER);
 			ast_channel_unlock(channel->owner);
 			ast_hangup(channel->owner);
 			channel->cause = AST_CAUSE_NO_ANSWER;
 			channel->owner = NULL;
-		} else if ((lowest_timeout == -1) || (lowest_timeout > channel->timeout)) {
+		} else if (channel->timeout >= 0 && ((lowest_timeout == -1) || (lowest_timeout > channel->timeout))) {
 			lowest_timeout = channel->timeout;
 		}
+	}
+
+	/* The global timeout still counts if it has not tripped */
+	if (dial->state != AST_DIAL_RESULT_TIMEOUT && dial->timeout >= 0
+		&& ((lowest_timeout == -1) || (lowest_timeout > dial->timeout))) {
+		lowest_timeout = dial->timeout;
 	}
 
 	/* Calculate the new timeout using the lowest timeout found */
