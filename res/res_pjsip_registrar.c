@@ -25,6 +25,7 @@
 
 #include "asterisk.h"
 
+#include <math.h>
 #include <signal.h>
 #include <pjsip.h>
 #include <pjsip_ua.h>
@@ -307,7 +308,7 @@ static int registrar_add_contact(void *obj, void *arg, int flags)
 		pjsip_contact_hdr *hdr = pjsip_contact_hdr_create(tdata->pool);
 		hdr->uri = parsed;
 		if (!ast_tvzero(contact->expiration_time)) {
-			hdr->expires = ast_tvdiff_ms(contact->expiration_time, ast_tvnow()) / 1000;
+			hdr->expires = round(ast_tvdiff_ms(contact->expiration_time, ast_tvnow()) / 1000.0L);
 		} else {
 			hdr->expires = PJSIP_EXPIRES_NOT_SPECIFIED;
 		}
