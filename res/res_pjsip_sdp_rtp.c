@@ -1851,6 +1851,10 @@ static int negotiate_incoming_sdp_stream(struct ast_sip_session *session,
 		}
 	}
 
+	if (!stream->conn && !sdp->conn) {
+		SCOPE_EXIT_RTN_VALUE(0, "No connection info\n");
+	}
+
 	ast_copy_pj_str(host, stream->conn ? &stream->conn->addr : &sdp->conn->addr, sizeof(host));
 
 	/* Ensure that the address provided is valid */
