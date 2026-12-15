@@ -88,8 +88,6 @@ struct extension_state_device_source {
 	struct ast_extension_state_device_state_info *info;
 	/*! \brief Synchronous subscription to the device state topic */
 	struct stasis_subscription *device_state_subscription;
-	/*! \brief The current version for this source */
-	unsigned int version;
 };
 
 AST_VECTOR(device_state_sources_vector, struct extension_state_device_source *);
@@ -472,7 +470,8 @@ static struct extension_state_device_source *extension_state_device_source_alloc
 		return NULL;
 	}
 
-	source->info = extension_state_device_state_info_alloc(device, ast_device_state(device));
+	/* The caller reads the actual state under the state lock before registering this source. */
+	source->info = extension_state_device_state_info_alloc(device, AST_DEVICE_UNKNOWN);
 	if (!source->info) {
 		extension_state_device_source_destroy(source);
 		return NULL;
@@ -556,15 +555,48 @@ static struct ast_extension_state_presence_snapshot *extension_state_presence_sn
 }
 
 /*!
- * \brief device source non-matching version comparator for AST_VECTOR_REMOVE_CMP_UNORDERED()
+ * \internal
+ * \brief Find a source by device name.
  *
- * \param elem Element to compare against
- * \param value Value to compare with the vector element.
- *
- * \return 0 if element does not match.
- * \return Non-zero if element matches.
+ * Sources already stored in an extension state's vector require the state lock,
+ * since callbacks and source updates may modify them concurrently.
  */
-#define DEVICE_SOURCE_ELEM_VERSION_CMP(elem, value) ((elem)->version != (value))
+static struct extension_state_device_source *extension_state_device_source_find(
+	struct device_state_sources_vector *sources, const char *device)
+{
+	int i;
+
+	for (i = 0; i < AST_VECTOR_SIZE(sources); ++i) {
+		struct extension_state_device_source *source = AST_VECTOR_GET(sources, i);
+
+		if (!strcmp(source->info->device, device)) {
+			return source;
+		}
+	}
+
+	return NULL;
+}
+
+/*!
+ * \internal
+ * \brief Destroy sources not in keep.
+ * \pre The caller holds the extension_states container lock, but not the
+ *      extension state lock.
+ */
+static void extension_state_device_sources_discard(struct device_state_sources_vector *sources,
+	struct device_state_sources_vector *keep)
+{
+	int i;
+
+	for (i = 0; i < AST_VECTOR_SIZE(sources); ++i) {
+		struct extension_state_device_source *source = AST_VECTOR_GET(sources, i);
+
+		if (!AST_VECTOR_GET_CMP(keep, source, AST_VECTOR_ELEM_DEFAULT_CMP)) {
+			extension_state_device_source_destroy(source);
+		}
+	}
+	AST_VECTOR_FREE(sources);
+}
 
 /*!
  * \internal
@@ -573,6 +605,9 @@ static struct ast_extension_state_presence_snapshot *extension_state_presence_sn
  * \param state The extension state to update
  * \param exten The extension to update
  * \retval 0 on success, -1 on failure
+ *
+ * \pre The extension_states container must be locked by the caller.
+ * \pre The state must not already be locked by the calling thread.
  *
  * This function updates the sources of an extension state by parsing the app part
  * of the extension and updating the device and presence state sources.
@@ -583,12 +618,18 @@ static int extension_state_update_sources(struct extension_state *state, struct 
 	char *devices, *device, *presence_state_sources;
 	struct ast_devstate_aggregate agg;
 	enum ast_extension_states new_device_state;
-	unsigned int version;
+	struct device_state_sources_vector replacement;
+	struct device_state_sources_vector previous;
+	int i;
 	struct ast_extension_state_device_snapshot *device_snapshot = NULL;
 	struct ast_extension_state_presence_snapshot *presence_snapshot = NULL;
 
 	ast_str_set(&str, 0, "%s", ast_get_extension_app(exten));
 	devices = ast_str_buffer(str);
+
+	if (AST_VECTOR_INIT(&replacement, 0)) {
+		return -1;
+	}
 
 	ao2_lock(state);
 
@@ -601,47 +642,79 @@ static int extension_state_update_sources(struct extension_state *state, struct 
 		*presence_state_sources++ = '\0';
 	}
 
-	ast_devstate_aggregate_init(&agg);
-
-	version = ast_random();
-
 	/* Devices are separated by '&' */
 	while ((device = strsep(&devices, "&"))) {
-		struct extension_state_device_source *source = NULL;
-		int i;
+		struct extension_state_device_source *source;
+		int created = 0;
 
 		/* Skip any device names that are empty, as we can do nothing */
 		if (ast_strlen_zero(device)) {
 			continue;
 		}
 
-		for (i = 0; i < AST_VECTOR_SIZE(&state->device_state_sources); i++) {
-			struct extension_state_device_source *existing_source = AST_VECTOR_GET(&state->device_state_sources, i);
-
-			if (!strcmp(existing_source->info->device, device)) {
-				source = existing_source;
-				break;
-			}
+		if (extension_state_device_source_find(&replacement, device)) {
+			continue;
 		}
+		source = extension_state_device_source_find(&state->device_state_sources, device);
+
+		/*
+		 * If the source wasn't found in the current sources, allocate a new one and mark
+		 * that it was created so we can destroy it if we fail to append it to the
+		 * replacement vector.
+		 */
 		if (!source) {
+			/*
+			 * The callback registered by extension_state_device_source_alloc()
+			 * (extension_state_device_state_cb) runs from the device-state topic
+			 * subscription path and can arrive while that topic lock is held.
+			 * It then takes the per-extension state lock.
+			 *
+			 * Subscribing here also needs the same device topic lock. If we keep
+			 * the state lock while subscribing we can invert lock order and deadlock
+			 * with that callback path.
+			 *
+			 * The extension_states container lock serializes source updates and
+			 * keeps this state object alive while we temporarily drop/reacquire the
+			 * state lock around subscription.
+			 */
+			ao2_unlock(state);
 			source = extension_state_device_source_alloc(state, device);
+			ao2_lock(state);
 			if (!source) {
-				ao2_unlock(state);
-				return -1;
+				goto fail;
 			}
-			AST_VECTOR_APPEND(&state->device_state_sources, source);
+			created = 1;
+		}
+
+		if (AST_VECTOR_APPEND(&replacement, source)) {
+			if (created) {
+				ao2_unlock(state);
+				extension_state_device_source_destroy(source);
+				ao2_lock(state);
+			}
+			goto fail;
+		}
+	}
+
+	/* Build the replacement. */
+	ast_devstate_aggregate_init(&agg);
+	for (i = 0; i < AST_VECTOR_SIZE(&replacement); i++) {
+		struct extension_state_device_source *source = AST_VECTOR_GET(&replacement, i);
+
+		if (!AST_VECTOR_GET_CMP(&state->device_state_sources, source, AST_VECTOR_ELEM_DEFAULT_CMP)) {
+			/*
+			 * Callbacks ignored this device before it was registered, so we have
+			 * to read its current state now. We haven't created a referring
+			 * snapshot yet so this new info can be still be set.
+			 */
+			source->info->state = ast_device_state(source->info->device);
 		}
 
 		ast_devstate_aggregate_add(&agg, source->info->state);
-		source->version = version;
 	}
 
-	/* Do a pass and remove all old device sources */
-	AST_VECTOR_REMOVE_ALL_CMP_UNORDERED(&state->device_state_sources, version,
-		DEVICE_SOURCE_ELEM_VERSION_CMP, extension_state_device_source_destroy);
-
 	/* If device state sources exist it is what produces the device state, otherwise we use the default */
-	if (AST_VECTOR_SIZE(&state->device_state_sources)) {
+	if (AST_VECTOR_SIZE(&replacement)) {
 		new_device_state = ast_devstate_to_extenstate(ast_devstate_aggregate_result(&agg));
 	} else {
 		new_device_state = AST_EXTENSION_UNAVAILABLE;
@@ -649,12 +722,22 @@ static int extension_state_update_sources(struct extension_state *state, struct 
 
 	/* If the device state has changed, create a new snapshot */
 	if (state->device_snapshot->state != new_device_state) {
-		device_snapshot = extension_state_device_snapshot_create(new_device_state, &state->device_state_sources, NULL);
+		device_snapshot = extension_state_device_snapshot_create(new_device_state, &replacement, NULL);
+		if (!device_snapshot) {
+			goto fail;
+		}
 	}
 	if (!device_snapshot) {
 		/* If there's no new device snapshot we use the old one */
 		device_snapshot = state->device_snapshot;
 	}
+
+	/*
+	 * Transfer the source list atomically. If we don't, as we drop and reacquire the lock,
+	 * subscription callbacks that run concurrently could see a transient set of sources.
+	 */
+	previous = state->device_state_sources;
+	state->device_state_sources = replacement;
 
 	/* If the presence state has changed, create a new snapshot */
 	if (strcmp(S_OR(state->presence_sources_string, ""), S_OR(presence_state_sources, ""))) {
@@ -712,7 +795,13 @@ static int extension_state_update_sources(struct extension_state *state, struct 
 
 	ao2_unlock(state);
 
+	extension_state_device_sources_discard(&previous, &state->device_state_sources);
 	return 0;
+
+fail:
+	ao2_unlock(state);
+	extension_state_device_sources_discard(&replacement, &state->device_state_sources);
+	return -1;
 }
 
 /*!
