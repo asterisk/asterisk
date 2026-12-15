@@ -130,8 +130,6 @@
 /*! \page App_minivm_todo Asterisk Mini-Voicemail - todo
  *	- configure accounts from AMI?
  *	- test, test, test, test
- *	- fix "vm-theextensionis.gsm" voiceprompt from Allison in various formats
- *		"The extension you are calling"
  *	- For trunk, consider using channel storage for information passing between small applications
  *	- Set default directory for voicemail
  *	- New app for creating directory for account if it does not exist
@@ -1495,19 +1493,14 @@ static int invent_message(struct ast_channel *chan, char *domain, char *username
 			i++;
 		}
 
-		if (numericusername) {
-			if (ast_streamfile(chan, "vm-theperson", ast_channel_language(chan)))
-				return -1;
-			if ((res = ast_waitstream(chan, ecodes)))
-				return res;
+		if (ast_streamfile(chan, "vm-theperson", ast_channel_language(chan)))
+			return -1;
+		if ((res = ast_waitstream(chan, ecodes)))
+			return res;
 
+		if (numericusername) {
 			res = ast_say_digit_str(chan, username, ecodes, ast_channel_language(chan));
 			if (res)
-				return res;
-		} else {
-			if (ast_streamfile(chan, "vm-theextensionis", ast_channel_language(chan)))
-				return -1;
-			if ((res = ast_waitstream(chan, ecodes)))
 				return res;
 		}
 	}
@@ -2168,7 +2161,6 @@ static int minivm_greet_exec(struct ast_channel *chan, const char *data)
 	int res = 0;
 	int ouseexten = 0;
 	char tmp[PATH_MAX];
-	char dest[PATH_MAX];
 	char prefile[PATH_MAX] = "";
 	char tempfile[PATH_MAX] = "";
 	char ext_context[256] = "";
@@ -2219,19 +2211,21 @@ static int minivm_greet_exec(struct ast_channel *chan, const char *data)
 	else
 		ast_copy_string(ext_context, vmu->domain, sizeof(ext_context));
 
+	/* The greetings are sound files, recorded by MinivmAccMess(), so check
+	 * for them using ast_fileexists(), which tries all formats. */
 	if (ast_test_flag(&leave_options, OPT_BUSY_GREETING)) {
-		res = check_dirpath(dest, sizeof(dest), vmu->domain, username, "busy");
-		if (res)
-			snprintf(prefile, sizeof(prefile), "%s%s/%s/busy", MVM_SPOOL_DIR, vmu->domain, username);
+		snprintf(prefile, sizeof(prefile), "%s%s/%s/busy", MVM_SPOOL_DIR, vmu->domain, username);
 	} else if (ast_test_flag(&leave_options, OPT_UNAVAIL_GREETING)) {
-		res = check_dirpath(dest, sizeof(dest), vmu->domain, username, "unavail");
-		if (res)
-			snprintf(prefile, sizeof(prefile), "%s%s/%s/unavail", MVM_SPOOL_DIR, vmu->domain, username);
+		snprintf(prefile, sizeof(prefile), "%s%s/%s/unavailable", MVM_SPOOL_DIR, vmu->domain, username);
+	}
+	if (!ast_strlen_zero(prefile) && ast_fileexists(prefile, NULL, NULL) <= 0) {
+		ast_debug(2, "Greeting %s does not exist\n", prefile);
+		prefile[0] = '\0';
 	}
 	/* Check for temporary greeting - it overrides busy and unavail */
 	snprintf(tempfile, sizeof(tempfile), "%s%s/%s/temp", MVM_SPOOL_DIR, vmu->domain, username);
-	if (!(res = check_dirpath(dest, sizeof(dest), vmu->domain, username, "temp"))) {
-		ast_debug(2, "Temporary message directory does not exist, using default (%s)\n", tempfile);
+	if (ast_fileexists(tempfile, NULL, NULL) > 0) {
+		ast_debug(2, "Temporary greeting exists, using it (%s)\n", tempfile);
 		ast_copy_string(prefile, tempfile, sizeof(prefile));
 	}
 	ast_debug(2, "Preparing to play message ...\n");
@@ -2267,7 +2261,7 @@ static int minivm_greet_exec(struct ast_channel *chan, const char *data)
 		if (ast_streamfile(chan, prefile, ast_channel_language(chan)) > -1)
 			res = ast_waitstream(chan, ecodes);
 	} else {
-		ast_debug(2, "%s doesn't exist, doing what we can\n", prefile);
+		ast_debug(2, "No greeting found, playing the default message\n");
 		res = invent_message(chan, vmu->domain, username, ast_test_flag(&leave_options, OPT_BUSY_GREETING), ecodes);
 	}
 	if (res < 0) {
