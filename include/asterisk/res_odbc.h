@@ -30,6 +30,7 @@
 #include <sql.h>
 #include <sqlext.h>
 #include <sqltypes.h>
+#include "asterisk/compiler.h"
 #include "asterisk/linkedlists.h"
 #include "asterisk/strings.h"
 
@@ -82,6 +83,7 @@ struct odbc_cache_tables {
  * \param stmt The prepared statement handle
  * \retval 0 on success
  * \retval -1 on failure
+ * \deprecated
  *
  * This function was originally designed simply to execute a prepared
  * statement handle and to retry if the initial execution failed.
@@ -94,7 +96,7 @@ struct odbc_cache_tables {
  * This function really only ever worked with MySQL, where the statement handle is
  * not prepared on the server.  If you are not using MySQL, you should avoid it.
  */
-int ast_odbc_smart_execute(struct odbc_obj *obj, SQLHSTMT stmt) __attribute__((deprecated));
+int ast_odbc_smart_execute(struct odbc_obj *obj, SQLHSTMT stmt) attribute_deprecated;
 
 /*!
  * \brief Retrieves a connected ODBC object
