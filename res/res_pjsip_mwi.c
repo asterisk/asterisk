@@ -564,7 +564,15 @@ static void send_mwi_notify(struct mwi_subscription *sub)
 		}
 	}
 
-	ao2_callback(sub->stasis_subs, OBJ_NODATA, get_message_count, &counter);
+	/* Check and count under one lock, so a replace can't empty it in between */
+	ao2_lock(sub->stasis_subs);
+	if (!sub->is_solicited && !ao2_container_count(sub->stasis_subs)) {
+		/* No mailboxes left (replaced or removed): don't send a false 0/0 */
+		ao2_unlock(sub->stasis_subs);
+		return;
+	}
+	ao2_callback(sub->stasis_subs, OBJ_NODATA | OBJ_NOLOCK, get_message_count, &counter);
+	ao2_unlock(sub->stasis_subs);
 
 	if (sip_sub) {
 		const char *resource = ast_sip_subscription_get_resource_name(sip_sub);
@@ -602,20 +610,19 @@ static void send_mwi_notify(struct mwi_subscription *sub)
  * the mwi_subscription stays valid for any message still pending. Such a
  * message is handled as usual: an MWI state change queues a NOTIFY. That
  * NOTIFY counts only the mailboxes still subscribed on the mwi_subscription,
- * so once all of them are removed it reports no messages. By caller:
+ * and an unsolicited one with none left sends nothing (see send_mwi_notify()).
+ * By caller:
  *
  * - mwi_subscription_shutdown(): the solicited subscription is ending, or is
  *   replaced on a resource list refresh. It detaches the SIP subscription
  *   first, so nothing is sent.
- * - allow_and_or_replace_unsolicited(): a SUBSCRIBE replaces an unsolicited
- *   subscription. One more unsolicited NOTIFY can go to the endpoint's
- *   contacts, besides the NOTIFYs of the new solicited subscription.
- * - unsubscribe() from mwi_contact_deleted(): the endpoint has no contacts
- *   left, so nothing is sent, unless a contact registers again before the
- *   NOTIFY runs, in which case that contact gets it.
- * - unsubscribe() from create_mwi_subscriptions(): the subscriptions are
- *   recreated for a configuration change, and the old one can still send a
- *   NOTIFY to the endpoint's contacts.
+ * - allow_and_or_replace_unsolicited(): a solicited subscription replaces an
+ *   unsolicited one. If the unsolicited one still has other mailboxes, one
+ *   more unsolicited NOTIFY for them can go to the endpoint's contacts.
+ * - unsubscribe() from mwi_contact_deleted() and create_mwi_subscriptions():
+ *   the endpoint has no contacts left, or the subscriptions are recreated for
+ *   a configuration change. The old one has no mailboxes left, so nothing is
+ *   sent.
  * - unsubscribe() from unload_module(): unload waits for the final messages,
  *   which come after any other pending message, and then for the MWI
  *   serializer pool.
@@ -793,19 +800,22 @@ static int has_mwi_subscription(struct ao2_container *container,
  * \internal
  * \brief Allow and/or replace the unsolicited subscription
  *
- * Checks to see if solicited subscription is allowed. If allowed, and an
- * unsolicited one exists then prepare for replacement by removing the
- * current unsolicited subscription.
+ * Checks to see if solicited subscription is allowed. If allowed, an
+ * unsolicited one exists, and replace is set, then remove the current
+ * unsolicited subscription.
+ *
+ * \note Must be called with the unsolicited_mwi container locked.
  *
  * \param endpoint The endpoint
  * \param mailbox The mailbox
  * \param unsolicited_mwi A container of unsolicited mwi objects
+ * \param replace Remove the unsolicited subscription if allowed
  *
  * \retval 1 if a solicited subscription is allowed for the endpoint/mailbox
  *         0 otherwise
  */
 static int allow_and_or_replace_unsolicited(struct ast_sip_endpoint *endpoint, const char *mailbox,
-	struct ao2_container *unsolicited_mwi)
+	struct ao2_container *unsolicited_mwi, int replace)
 {
 	struct mwi_subscription *mwi_sub;
 	struct mwi_stasis_subscription *mwi_stasis;
@@ -822,10 +832,16 @@ static int allow_and_or_replace_unsolicited(struct ast_sip_endpoint *endpoint, c
 		return 0;
 	}
 
+	if (!replace) {
+		ao2_ref(mwi_stasis, -1);
+		ao2_ref(mwi_sub, -1);
+		return 1;
+	}
+
 	/*
 	 * The unsolicited subscription exists, and it is allowed to be replaced.
-	 * So, first remove the unsolicited stasis subscription, and if aggregation
-	 * is not enabled then also remove the mwi_subscription object as well.
+	 * So, first remove the unsolicited stasis subscription, then remove the
+	 * mwi_subscription object as well if it has no mailboxes left.
 	 */
 	ast_debug(1, "Unsolicited subscription being replaced by solicited for "
 			"endpoint '%s' mailbox '%s'\n", ast_sorcery_object_get_id(endpoint), mailbox);
@@ -837,7 +853,8 @@ static int allow_and_or_replace_unsolicited(struct ast_sip_endpoint *endpoint, c
 	ao2_unlink(mwi_sub->stasis_subs, mwi_stasis);
 	unsubscribe_stasis(mwi_stasis, NULL, 0);
 
-	if (!endpoint->subscription.mwi.aggregate) {
+	/* Only added to under the unsolicited_mwi lock, so the count is stable */
+	if (!ao2_container_count(mwi_sub->stasis_subs)) {
 		ao2_unlink(unsolicited_mwi, mwi_sub);
 	}
 
@@ -846,6 +863,26 @@ static int allow_and_or_replace_unsolicited(struct ast_sip_endpoint *endpoint, c
 
 	/* This solicited subscription is replacing an unsolicited one, so allow */
 	return 1;
+}
+
+/*!
+ * \internal
+ * \brief Replace the unsolicited subscriptions for a solicited one's mailboxes
+ *
+ * \note Must be called with the unsolicited_mwi container locked.
+ */
+static void replace_unsolicited(struct ast_sip_endpoint *endpoint, struct mwi_subscription *sub,
+	struct ao2_container *unsolicited_mwi)
+{
+	struct ao2_iterator iter;
+	struct mwi_stasis_subscription *mwi_stasis;
+
+	iter = ao2_iterator_init(sub->stasis_subs, 0);
+	while ((mwi_stasis = ao2_iterator_next(&iter))) {
+		allow_and_or_replace_unsolicited(endpoint, mwi_stasis->mailbox, unsolicited_mwi, 1);
+		ao2_ref(mwi_stasis, -1);
+	}
+	ao2_iterator_destroy(&iter);
 }
 
 static int send_notify(void *obj, void *arg, int flags);
@@ -947,7 +984,8 @@ static int mwi_validate_for_aor(void *obj, void *arg, int flags)
 			continue;
 		}
 
-		if (!allow_and_or_replace_unsolicited(endpoint, mailbox, unsolicited_mwi)) {
+		/* Only check: the replace waits until the solicited one is established */
+		if (!allow_and_or_replace_unsolicited(endpoint, mailbox, unsolicited_mwi, 0)) {
 			ast_debug(1, "Endpoint '%s' already configured for unsolicited MWI for mailbox '%s'. "
 					"Denying MWI subscription to %s\n", ast_sorcery_object_get_id(endpoint), mailbox,
 					ast_sorcery_object_get_id(aor));
@@ -1088,6 +1126,7 @@ static int mwi_subscription_established(struct ast_sip_subscription *sip_sub)
 {
 	const char *resource = ast_sip_subscription_get_resource_name(sip_sub);
 	struct mwi_subscription *sub;
+	struct ao2_container *unsolicited_mwi;
 	struct ast_sip_endpoint *endpoint = ast_sip_subscription_get_endpoint(sip_sub);
 	struct ao2_container *solicited_mwi = ao2_global_obj_ref(mwi_solicited);
 
@@ -1096,7 +1135,16 @@ static int mwi_subscription_established(struct ast_sip_subscription *sip_sub)
 		return -1;
 	}
 
-	/* Unload drains solicited_mwi under its lock, so create and link under it too */
+	/*
+	 * Link the solicited subscription and replace the unsolicited ones in a
+	 * single step, so contact changes see one or the other. Lock unsolicited
+	 * first, as create_unsolicited_mwi_subscriptions() does. Unload drains
+	 * solicited_mwi under its lock, so create and link under it too.
+	 */
+	unsolicited_mwi = ao2_global_obj_ref(mwi_unsolicited);
+	if (unsolicited_mwi) {
+		ao2_lock(unsolicited_mwi);
+	}
 	ao2_lock(solicited_mwi);
 	if (ast_shutdown_final()) {
 		sub = NULL;
@@ -1109,6 +1157,10 @@ static int mwi_subscription_established(struct ast_sip_subscription *sip_sub)
 	if (!sub) {
 		ao2_unlock(solicited_mwi);
 		ao2_ref(solicited_mwi, -1);
+		if (unsolicited_mwi) {
+			ao2_unlock(unsolicited_mwi);
+			ao2_ref(unsolicited_mwi, -1);
+		}
 		ao2_cleanup(endpoint);
 		return -1;
 	}
@@ -1124,6 +1176,13 @@ static int mwi_subscription_established(struct ast_sip_subscription *sip_sub)
 	ao2_link_flags(solicited_mwi, sub, OBJ_NOLOCK);
 	ao2_unlock(solicited_mwi);
 	ao2_ref(solicited_mwi, -1);
+
+	if (unsolicited_mwi) {
+		/* Only the mailboxes actually subscribed replace unsolicited ones */
+		replace_unsolicited(endpoint, sub, unsolicited_mwi);
+		ao2_unlock(unsolicited_mwi);
+		ao2_ref(unsolicited_mwi, -1);
+	}
 
 	ao2_cleanup(sub);
 	ao2_cleanup(endpoint);
