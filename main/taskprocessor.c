@@ -270,6 +270,38 @@ static void default_task_pushed(struct ast_taskprocessor_listener *listener, int
 	}
 }
 
+/*!
+ * \internal
+ * \brief Take one pending wakeup of the processing thread, without waiting
+ *
+ * The processing thread waits on the semaphore once for each task pushed, and
+ * then executes one task. So a task can only be taken out of the queue
+ * together with a wakeup that has not been used yet. If there is none, every
+ * task left in the queue is needed by a wakeup that the thread has already
+ * taken, or that a pusher has yet to post.
+ *
+ * \note The taskprocessor must be locked, so the queue and the semaphore are
+ * changed together.
+ *
+ * \retval 1 a wakeup was taken
+ * \retval 0 there was none
+ */
+static int default_listener_take_wakeup(struct default_taskprocessor_listener_pvt *pvt)
+{
+	/* A time in the past, so this never waits */
+	static const struct timespec past = { 0, };
+
+	for (;;) {
+		errno = 0;
+		if (!ast_sem_timedwait(&pvt->sem, &past)) {
+			return 1;
+		}
+		if (errno != EINTR) {
+			return 0;
+		}
+	}
+}
+
 static int default_listener_die(void *data)
 {
 	struct default_taskprocessor_listener_pvt *pvt = data;
@@ -1067,17 +1099,23 @@ static void tps_taskprocessor_dtor(void *tps)
 	t->listener = NULL;
 }
 
+/* account for a task having been taken out of the queue, the taskprocessor must be locked */
+static void tps_task_removed(struct ast_taskprocessor *tps)
+{
+	--tps->tps_queue_size;
+	if (tps->high_water_alert && tps->tps_queue_size <= tps->tps_queue_low) {
+		tps->high_water_alert = 0;
+		tps_alert_add(tps, -1);
+	}
+}
+
 /* pop the front task and return it */
 static struct tps_task *tps_taskprocessor_pop(struct ast_taskprocessor *tps)
 {
 	struct tps_task *task;
 
 	if ((task = AST_LIST_REMOVE_HEAD(&tps->tps_queue, list))) {
-		--tps->tps_queue_size;
-		if (tps->high_water_alert && tps->tps_queue_size <= tps->tps_queue_low) {
-			tps->high_water_alert = 0;
-			tps_alert_add(tps, -1);
-		}
+		tps_task_removed(tps);
 	}
 	return task;
 }
@@ -1101,6 +1139,24 @@ unsigned int ast_taskprocessor_is_executing(const struct ast_taskprocessor *tps)
 	 * tolerates.
 	 */
 	return tps->executing;
+}
+
+void ast_taskprocessor_get_activity(struct ast_taskprocessor *tps, unsigned long *processed,
+	unsigned int *executing, long *queued)
+{
+	if (!tps) {
+		*processed = 0;
+		*executing = 0;
+		*queued = 0;
+		return;
+	}
+
+	/* The executing thread changes these together with the lock held */
+	ao2_lock(tps);
+	*processed = tps->stats._tasks_processed_count;
+	*executing = tps->executing;
+	*queued = tps->tps_queue_size;
+	ao2_unlock(tps);
 }
 
 struct ast_taskprocessor_listener *ast_taskprocessor_listener(struct ast_taskprocessor *tps)
@@ -1382,6 +1438,61 @@ static int taskprocessor_push(struct ast_taskprocessor *tps, struct tps_task *t)
 	ao2_unlock(tps);
 	tps->listener->callbacks->task_pushed(tps->listener, was_empty);
 	return 0;
+}
+
+long ast_taskprocessor_move_tasks(struct ast_taskprocessor *src, struct ast_taskprocessor *dst,
+	ast_taskprocessor_move_filter filter, void *arg, long max)
+{
+	AST_LIST_HEAD_NOLOCK(, tps_task) moved = AST_LIST_HEAD_NOLOCK_INIT_VALUE;
+	struct default_taskprocessor_listener_pvt *pvt;
+	struct tps_task *t;
+	long count = 0;
+
+	if (!src || !dst || src == dst) {
+		return 0;
+	}
+
+	/* How a queued task wakes up the thread that executes it is only known for
+	 * the default listener, a task can't be taken from any other safely.
+	 */
+	if (src->listener->callbacks != &default_listener_callbacks) {
+		return 0;
+	}
+	pvt = src->listener->user_data;
+
+	ao2_lock(src);
+	AST_LIST_TRAVERSE_SAFE_BEGIN(&src->tps_queue, t, list) {
+		/* Local data belongs to this taskprocessor, and the task that stops the
+		 * default listener has to execute on its own thread.
+		 */
+		if (t->wants_local || t->callback.execute == default_listener_die) {
+			continue;
+		}
+		if (filter && !filter(t->callback.execute, t->datap, arg)) {
+			continue;
+		}
+		/* The task leaves together with a wakeup that has not been used, or not
+		 * at all. Taking them separately could leave a task behind with nothing
+		 * to wake the thread for it, or a wakeup with no task.
+		 */
+		if (!default_listener_take_wakeup(pvt)) {
+			break;
+		}
+		AST_LIST_REMOVE_CURRENT(list);
+		tps_task_removed(src);
+		AST_LIST_INSERT_TAIL(&moved, t, list);
+		if (++count == max) {
+			break;
+		}
+	}
+	AST_LIST_TRAVERSE_SAFE_END;
+	ao2_unlock(src);
+
+	while ((t = AST_LIST_REMOVE_HEAD(&moved, list))) {
+		taskprocessor_push(dst, t);
+	}
+
+	return count;
 }
 
 int __ast_taskprocessor_push(struct ast_taskprocessor *tps, int (*task_exe)(void *datap), void *datap,
