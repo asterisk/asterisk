@@ -91,10 +91,6 @@ documentation_language = en_US	; Set the language you want documentation
 ;lockconfdir = no		; Protect the directory containing the
 				; configuration files (/etc/asterisk) with a
 				; lock.
-;stdexten = gosub		; How to invoke the extensions.conf stdexten.
-				; gosub - Invoke the stdexten using a gosub as
-				;         documented in extensions.conf.sample.
-				; Default gosub.
 ;live_dangerously = no		; Enable the execution of 'dangerous' dialplan
 				; functions and configuration file access from
 				; external sources (AMI, etc.) These functions
