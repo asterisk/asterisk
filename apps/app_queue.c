@@ -6221,6 +6221,7 @@ static int update_queue_local(struct call_queue *q, struct member *member,
 {
 	int oldtalktime;
 	int newtalktime;
+	struct member *live;
 
 	if (!starttime) {
 		return 0;
@@ -6228,13 +6229,26 @@ static int update_queue_local(struct call_queue *q, struct member *member,
 
 	newtalktime = (int)(time(NULL) - starttime);
 
+	ao2_lock(q);
+	/* A reload replaces each static member with a new object and moves any
+	 * call in progress onto it (see reload_single_member()), but a call
+	 * answered before the reload still references the old one. Use the object
+	 * in the queue now if it carries this call. Otherwise keep the one passed
+	 * in: the member was removed (or removed and added again) during the call,
+	 * and the call is still counted for the queue.
+	 */
+	live = ao2_find(q->members, member, OBJ_POINTER);
+	if (live && live->starttime == starttime) {
+		member = live;
+	}
+
 	/* It is possible for us to be called when a call has already been considered terminated
 	 * and data updated, so to ensure we only act on the call that the agent is currently in
 	 * we check when the call was bridged.
 	 */
-	ao2_lock(q);
 	if (member->starttime != starttime) {
 		ao2_unlock(q);
+		ao2_cleanup(live);
 		return 0;
 	}
 	member->starttime = 0;
@@ -6263,6 +6277,7 @@ static int update_queue_local(struct call_queue *q, struct member *member,
 	 * calls will not occur.
 	 */
 	pending_members_remove(member);
+	ao2_cleanup(live);
 
 	return 1;
 }
@@ -7329,6 +7344,7 @@ static int try_calling(struct queue_ent *qe, struct ast_flags opts, char **opt_a
 	struct queue_end_bridge *queue_end_bridge = NULL;
 	int callcompletedinsl;
 	time_t starttime;
+	struct member *live_member;
 
 	memset(&bridge_config, 0, sizeof(bridge_config));
 	time(&now);
@@ -7514,7 +7530,7 @@ static int try_calling(struct queue_ent *qe, struct ast_flags opts, char **opt_a
 		recalc_holdtime(qe, (now - qe->start));
 		member = lpeer->member;
 		ao2_lock(qe->parent);
-		callcompletedinsl = member->callcompletedinsl = ((now - qe->start) <= qe->parent->servicelevel);
+		callcompletedinsl = ((now - qe->start) <= qe->parent->servicelevel);
 		ao2_unlock(qe->parent);
 		/* Increment the refcount for this member, since we're going to be using it for awhile in here. */
 		ao2_ref(member, 1);
@@ -7749,6 +7765,15 @@ static int try_calling(struct queue_ent *qe, struct ast_flags opts, char **opt_a
 		}
 
 		ao2_lock(qe->parent);
+		/* The member was taken from the queue when the call attempts were made.
+		 * A reload while they rang replaces the object, so record the call on
+		 * the one in the queue now.
+		 */
+		if ((live_member = ao2_find(qe->parent->members, member, OBJ_POINTER))) {
+			ao2_ref(member, -1);
+			member = live_member;
+		}
+		member->callcompletedinsl = callcompletedinsl;
 		time(&member->starttime);
 		starttime = member->starttime;
 		ao2_unlock(qe->parent);
@@ -10095,6 +10120,13 @@ static void reload_single_member(const char *memberdata, struct call_queue *q)
 			/* Don't reset agent stats either */
 			newm->calls = cur->calls;
 			newm->lastcall = cur->lastcall;
+			newm->lastqueue = cur->lastqueue;
+			/* Move a call in progress to the new object, so it's credited to this
+			 * member when it ends, and only once */
+			newm->starttime = cur->starttime;
+			newm->callcompletedinsl = cur->callcompletedinsl;
+			cur->starttime = 0;
+			cur->callcompletedinsl = 0;
 
 			ao2_link(q->members, newm);
 			ao2_unlink(q->members, cur);
