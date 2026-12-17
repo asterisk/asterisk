@@ -901,6 +901,93 @@
 			]
 		},
 		{
+			"path": "/channels/{channelId}/sendMessage",
+			"description": "Send a message on a channel's active dialog.",
+			"operations": [
+				{
+					"httpMethod": "POST",
+					"since": [
+						"20.23.0",
+						"22.13.0",
+						"23.7.0",
+						"24.1.0"
+					],
+					"summary": "Send a message on a channel's active dialog.",
+					"notes": "The outcome arrives asynchronously as a ChannelMessageDeliveryStatus event on the channel, matched by request_id. It is only delivered while the channel is still alive. If the channel is hung up while the request is pending, no event is sent and the outcome is unknown, so treat ChannelDestroyed or StasisEnd on that channel as the end of the request. A channel whose driver cannot send the message gets status unsupported. So does a Local channel whose other half is in Stasis outside a bridge. This does not cover every case. A softmix bridge drops the request, and a Local channel whose other half is missing or not in Stasis may drop it too. Then no event is sent. Treat a missing event as an unknown outcome and use a timeout.",
+					"nickname": "sendMessage",
+					"responseClass": "void",
+					"parameters": [
+						{
+							"name": "channelId",
+							"description": "Channel's id",
+							"paramType": "path",
+							"required": true,
+							"allowMultiple": false,
+							"dataType": "string"
+						},
+						{
+							"name": "to",
+							"description": "Name for the message to send to (e.g. for PJSIP channels this is the display name of the To header).",
+							"paramType": "query",
+							"required": false,
+							"allowMultiple": false,
+							"dataType": "string"
+						},
+						{
+							"name": "from",
+							"description": "Name for the message to send from (e.g. for PJSIP channels this is the display name of the From header).",
+							"paramType": "query",
+							"required": false,
+							"allowMultiple": false,
+							"dataType": "string"
+						},
+						{
+							"name": "body",
+							"description": "The body of the message, sent verbatim as the SIP MESSAGE body.",
+							"paramType": "query",
+							"required": true,
+							"allowMultiple": false,
+							"dataType": "string"
+						},
+						{
+							"name": "request_id",
+							"description": "Application-provided correlation identifier for async delivery workflow.",
+							"paramType": "query",
+							"required": true,
+							"allowMultiple": false,
+							"dataType": "string"
+						},
+						{
+							"name": "content_type",
+							"description": "Optional content type for the outbound SIP MESSAGE body. Defaults to text/plain.",
+							"paramType": "query",
+							"required": false,
+							"allowMultiple": false,
+							"dataType": "string"
+						}
+					],
+					"errorResponses": [
+						{
+							"code": 400,
+							"reason": "Body is required."
+						},
+						{
+							"code": 404,
+							"reason": "Channel not found"
+						},
+						{
+							"code": 409,
+							"reason": "Channel not in a Stasis application"
+						},
+						{
+							"code": 412,
+							"reason": "Channel in invalid state"
+						}
+					]
+				}
+			]
+		},
+		{
 			"path": "/channels/{channelId}/mute",
 			"description": "Mute a channel",
 			"operations": [

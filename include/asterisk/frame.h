@@ -312,6 +312,7 @@ enum ast_control_frame_type {
 	AST_CONTROL_STREAM_TOPOLOGY_REQUEST_CHANGE = 35,    /*!< Channel indication that a stream topology change has been requested */
 	AST_CONTROL_STREAM_TOPOLOGY_CHANGED = 36,           /*!< Channel indication that a stream topology change has occurred */
 	AST_CONTROL_STREAM_TOPOLOGY_SOURCE_CHANGED = 37,    /*!< Channel indication that one of the source streams has changed its source */
+	AST_CONTROL_MESSAGE = 38,		/*!< In-dialog message signaling. Carries an ast_control_message_payload. */
 
 	/*
 	 * WARNING WARNING WARNING WARNING WARNING WARNING WARNING WARNING WARNING
@@ -412,6 +413,40 @@ enum ast_control_transfer {
 	AST_TRANSFER_PROGRESS,    /*!< Transfer request on the channel is in progress */
 	AST_TRANSFER_UNAVAILABLE, /*!< Transfer request on the channel is unavailable */
 	AST_TRANSFER_INVALID,     /*!< Invalid state for none of the above. */
+};
+
+/*!
+ * \brief Kind of an AST_CONTROL_MESSAGE frame.
+ * \since 20.23.0
+ * \since 22.13.0
+ * \since 23.7.0
+ * \since 24.1.0
+ */
+enum ast_control_message_kind {
+	/*! Ask the channel driver to send an in-dialog message to the far end. */
+	AST_CONTROL_MESSAGE_REQUEST = 0,
+	/*! Report the outcome of an earlier REQUEST. */
+	AST_CONTROL_MESSAGE_STATUS,
+};
+
+/*!
+ * \brief Payload of an AST_CONTROL_MESSAGE frame.
+ *
+ * The frame data is a flat buffer, so ast_frdup() and friends copy it
+ * without pointer fixups. json holds json_len bytes of JSON text
+ * (not NUL terminated) describing the message or status.
+ * \since 20.23.0
+ * \since 22.13.0
+ * \since 23.7.0
+ * \since 24.1.0
+ */
+struct ast_control_message_payload {
+	/*! One of enum ast_control_message_kind. */
+	int kind;
+	/*! Number of bytes in json. */
+	size_t json_len;
+	/*! JSON body, json_len bytes. */
+	char json[];
 };
 
 struct ast_control_pvt_cause_code {
