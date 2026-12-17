@@ -1986,6 +1986,59 @@ char *ast_complete_channels(const char *line, const char *word, int pos, int sta
 	return ret;
 }
 
+/*!
+ * \internal
+ * \brief Parse the optional filter of the "group show channels" command
+ *
+ * The filter is a regular expression pattern, or "like" followed by a string.
+ * A single argument is always a pattern, also when it is "like".
+ *
+ * \param a           the CLI arguments
+ * \param regexbuf    set to the compiled pattern if there is one
+ * \param havepattern set if there is a pattern, the caller must regfree() regexbuf
+ * \param like        set to the string to look for if there is one, else to NULL
+ *
+ * \retval 0 on success
+ * \retval -1 the arguments are not valid
+ */
+static int group_show_filter(struct ast_cli_args *a, regex_t *regexbuf, int *havepattern, const char **like)
+{
+	*havepattern = 0;
+	*like = NULL;
+
+	if (a->argc == 3) {
+		return 0;
+	}
+
+	if (a->argc == 4) {
+		if (regcomp(regexbuf, a->argv[3], REG_EXTENDED | REG_NOSUB)) {
+			return -1;
+		}
+		*havepattern = 1;
+		return 0;
+	}
+
+	if (a->argc == 5 && !strcasecmp(a->argv[3], "like")) {
+		*like = a->argv[4];
+		return 0;
+	}
+
+	return -1;
+}
+
+/*!
+ * \internal
+ * \brief Check a group name against the filter of the "group show" commands
+ */
+static int group_show_match(const char *group, const regex_t *regexbuf, int havepattern, const char *like)
+{
+	if (havepattern) {
+		return !regexec(regexbuf, group, 0, NULL, 0);
+	}
+
+	return !like || strcasestr(group, like);
+}
+
 static char *group_show_channels(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
 {
 #define FORMAT_STRING  "%-25s  %-20s  %-20s\n"
@@ -1994,28 +2047,24 @@ static char *group_show_channels(struct ast_cli_entry *e, int cmd, struct ast_cl
 	int numchans = 0;
 	regex_t regexbuf;
 	int havepattern = 0;
+	const char *like = NULL;
 
 	switch (cmd) {
 	case CLI_INIT:
 		e->command = "group show channels";
 		e->usage =
-			"Usage: group show channels [pattern]\n"
+			"Usage: group show channels [pattern | like <string>]\n"
 			"       Lists all currently active channels with channel group(s) specified.\n"
 			"       Optional regular expression pattern is matched to group names for each\n"
-			"       channel.\n";
+			"       channel.  With 'like', only the groups with a name containing the\n"
+			"       string are listed.\n";
 		return NULL;
 	case CLI_GENERATE:
 		return NULL;
 	}
 
-	if (a->argc < 3 || a->argc > 4)
+	if (group_show_filter(a, &regexbuf, &havepattern, &like))
 		return CLI_SHOWUSAGE;
-
-	if (a->argc == 4) {
-		if (regcomp(&regexbuf, a->argv[3], REG_EXTENDED | REG_NOSUB))
-			return CLI_SHOWUSAGE;
-		havepattern = 1;
-	}
 
 	ast_cli(a->fd, FORMAT_STRING, "Channel", "Group", "Category");
 
@@ -2023,7 +2072,7 @@ static char *group_show_channels(struct ast_cli_entry *e, int cmd, struct ast_cl
 
 	gi = ast_app_group_list_head();
 	while (gi) {
-		if (!havepattern || !regexec(&regexbuf, gi->group, 0, NULL, 0)) {
+		if (group_show_match(gi->group, &regexbuf, havepattern, like)) {
 			ast_cli(a->fd, FORMAT_STRING, ast_channel_name(gi->chan), gi->group, (ast_strlen_zero(gi->category) ? "(default)" : gi->category));
 			numchans++;
 		}
@@ -2038,6 +2087,90 @@ static char *group_show_channels(struct ast_cli_entry *e, int cmd, struct ast_cl
 	ast_cli(a->fd, "%d active channel%s\n", numchans, ESS(numchans));
 	return CLI_SUCCESS;
 #undef FORMAT_STRING
+}
+
+static char *group_show_variables(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
+{
+#define FORMAT_STRING     "%-20s  %-20s\n"
+#define FORMAT_STRING_VAR "     %s=%s\n"
+
+	struct ast_group_meta *gmi = NULL;
+	struct ast_var_t *variable = NULL;
+	int numgroups = 0;
+	regex_t regexbuf;
+	int havepattern = 0;
+	const char *group_like = NULL;
+	const char *name_like = NULL;
+
+	switch (cmd) {
+	case CLI_INIT:
+		e->command = "group show variables";
+		e->usage =
+			"Usage: group show variables [pattern | group like <string> | name like <string>]\n"
+			"       Lists all currently active groups and their variables.\n"
+			"       Optional regular expression pattern is matched to group names.\n"
+			"       With 'group like', only the groups with a name containing the string\n"
+			"       are listed.  With 'name like', only the variables with a name\n"
+			"       containing the string are listed, with the groups that have one.\n";
+		return NULL;
+	case CLI_GENERATE:
+		return NULL;
+	}
+
+	if (a->argc == 4) {
+		if (regcomp(&regexbuf, a->argv[3], REG_EXTENDED | REG_NOSUB)) {
+			return CLI_SHOWUSAGE;
+		}
+		havepattern = 1;
+	} else if (a->argc == 6 && !strcasecmp(a->argv[4], "like") && !strcasecmp(a->argv[3], "group")) {
+		group_like = a->argv[5];
+	} else if (a->argc == 6 && !strcasecmp(a->argv[4], "like") && !strcasecmp(a->argv[3], "name")) {
+		name_like = a->argv[5];
+	} else if (a->argc != 3) {
+		return CLI_SHOWUSAGE;
+	}
+
+	ast_cli(a->fd, FORMAT_STRING, "Group", "Category");
+	ast_cli(a->fd, FORMAT_STRING_VAR, "Variable", "Value");
+
+	ast_app_group_meta_rdlock();
+	for (gmi = ast_app_group_meta_head(); gmi; gmi = AST_LIST_NEXT(gmi, group_meta_list)) {
+		int shown = 0;
+
+		if (!group_show_match(gmi->group, &regexbuf, havepattern, group_like)) {
+			continue;
+		}
+
+		if (!name_like) {
+			ast_cli(a->fd, FORMAT_STRING, gmi->group, S_OR(gmi->category, "(default)"));
+			shown = 1;
+		}
+
+		AST_LIST_TRAVERSE(&gmi->varshead, variable, entries) {
+			if (name_like && !strcasestr(ast_var_name(variable), name_like)) {
+				continue;
+			}
+
+			/* Filtering by variable name only lists the groups that have one */
+			if (!shown) {
+				ast_cli(a->fd, FORMAT_STRING, gmi->group, S_OR(gmi->category, "(default)"));
+				shown = 1;
+			}
+			ast_cli(a->fd, FORMAT_STRING_VAR, ast_var_name(variable), ast_var_value(variable));
+		}
+
+		numgroups += shown;
+	}
+	ast_app_group_meta_unlock();
+
+	if (havepattern) {
+		regfree(&regexbuf);
+	}
+
+	ast_cli(a->fd, "%d active group%s\n", numgroups, ESS(numgroups));
+	return CLI_SUCCESS;
+#undef FORMAT_STRING
+#undef FORMAT_STRING_VAR
 }
 
 static char *handle_cli_wait_fullybooted(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
@@ -2143,6 +2276,7 @@ static struct ast_cli_entry cli_channels_cli[] = {
 	AST_CLI_DEFINE(handle_showchan, "Display information on a specific channel"),
 	AST_CLI_DEFINE(handle_core_set_debug_channel, "Enable/disable debugging on a channel"),
 	AST_CLI_DEFINE(group_show_channels, "Display active channels with group(s)"),
+	AST_CLI_DEFINE(group_show_variables, "Display active groups and their variables"),
 	AST_CLI_DEFINE(handle_softhangup, "Request a hangup on a given channel"),
 };
 

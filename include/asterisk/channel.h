@@ -175,6 +175,9 @@ extern "C" {
 #define MAX_MUSICCLASS          80  /*!< Max length of the music class setting */
 #define AST_MAX_USER_FIELD      256 /*!< Max length of the channel user field */
 
+#define AST_MAX_GROUP_LEN		80	/*!< Max length of a channel group */
+#define AST_MAX_CATEGORY_LEN	80	/*!< Max length of a channel group category */
+
 #include "asterisk/frame.h"
 #include "asterisk/chanvars.h"
 #include "asterisk/config.h"
@@ -2978,6 +2981,19 @@ struct ast_group_info {
 	char *category;
 	char *group;
 	AST_LIST_ENTRY(ast_group_info) group_list;
+	unsigned int inherit;	/*!< Inherit flags, see enum ast_group_inherit_flags */
+	struct ast_group_meta *meta;	/*!< The group@category this is an assignment to */
+};
+
+/*! \brief list of groups currently in use */
+struct ast_group_meta {
+	int num_channels;				/*!< number of channels in this group */
+	struct varshead varshead;			/*!< A linked list for group variables, see GROUP_VAR() */
+
+	AST_LIST_ENTRY(ast_group_meta) group_meta_list;	/*!< Next group */
+
+	char category[AST_MAX_CATEGORY_LEN];
+	char group[AST_MAX_GROUP_LEN];
 };
 
 #define ast_channel_lock(chan) ao2_lock(chan)
