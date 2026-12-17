@@ -956,6 +956,15 @@
                            ; headers are received.  This option allows the
                            ; 'Q.850' Reason header to be suppressed.
                            ; (default: no)
+;defer_183_until_media =
+                           ; Send 180 Ringing without SDP when told to indicate
+                           ; progress on an incoming call, and send the 183
+                           ; Session Progress with SDP only with the first audio
+                           ; frame before answer, and only once. Ringing is
+                           ; a single 180 and inband_progress is ignored.
+                           ; Emulates chan_sip with progressinband=never and
+                           ; prematuremedia=no.
+                           ; (default: no)
 ;ignore_183_without_sdp =
                            ; Do not forward 183 when it doesn't contain SDP.
                            ; Certain SS7 internetworking scenarios can result in

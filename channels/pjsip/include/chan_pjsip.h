@@ -40,6 +40,10 @@ struct transport_info_data {
  * data structure
  */
 struct chan_pjsip_pvt {
+	/*! A 180 Ringing has been sent (defer_183_until_media) */
+	unsigned int ringing_sent:1;
+	/*! The 183 Session Progress has been sent (defer_183_until_media) */
+	unsigned int progress_sent:1;
 };
 
 #endif /* _CHAN_PJSIP_HEADER */

@@ -1182,6 +1182,8 @@ struct ast_sip_endpoint {
 	AST_STRING_FIELD_EXTENDED(tenantid);
 	/*! Ignore remote hold requests */
 	int suppress_moh_on_sendonly;
+	/*! Send 180 when told to indicate progress, and the 183 with the first media frame */
+	unsigned int defer_183_until_media;
 };
 
 /*! URI parameter for symmetric transport */
