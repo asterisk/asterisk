@@ -1966,11 +1966,25 @@ static void send_request_cb(void *token, pjsip_event *e)
 	ao2_ref(req_data, -1);
 }
 
+void ast_sip_run_outgoing_request_supplements(pjsip_tx_data *tdata,
+	struct ast_sip_endpoint *endpoint, struct ast_sip_contact *contact)
+{
+	struct ast_sip_supplement *supplement;
+
+	AST_RWLIST_RDLOCK(&supplements);
+	AST_LIST_TRAVERSE(&supplements, supplement, next) {
+		if (supplement->outgoing_request
+			&& does_method_match(&tdata->msg->line.req.method.name, supplement->method)) {
+			supplement->outgoing_request(endpoint, contact, tdata);
+		}
+	}
+	AST_RWLIST_UNLOCK(&supplements);
+}
+
 int ast_sip_send_out_of_dialog_request_with_tsx(pjsip_tx_data *tdata,
 	struct ast_sip_endpoint *endpoint, int timeout, void *token,
 	void (*callback)(void *token, pjsip_event *e), pjsip_transaction **tsx)
 {
-	struct ast_sip_supplement *supplement;
 	struct send_request_data *req_data;
 	struct ast_sip_contact *contact;
 
@@ -1990,14 +2004,7 @@ int ast_sip_send_out_of_dialog_request_with_tsx(pjsip_tx_data *tdata,
 
 	contact = ast_sip_mod_data_get(tdata->mod_data, supplement_module.id, MOD_DATA_CONTACT);
 
-	AST_RWLIST_RDLOCK(&supplements);
-	AST_LIST_TRAVERSE(&supplements, supplement, next) {
-		if (supplement->outgoing_request
-			&& does_method_match(&tdata->msg->line.req.method.name, supplement->method)) {
-			supplement->outgoing_request(endpoint, contact, tdata);
-		}
-	}
-	AST_RWLIST_UNLOCK(&supplements);
+	ast_sip_run_outgoing_request_supplements(tdata, endpoint, contact);
 
 	ast_sip_mod_data_set(tdata->pool, tdata->mod_data, supplement_module.id, MOD_DATA_CONTACT, NULL);
 	ao2_cleanup(contact);
