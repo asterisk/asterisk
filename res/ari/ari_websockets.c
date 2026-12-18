@@ -78,6 +78,41 @@ struct ast_websocket_server *ast_ws_server;
 	"  \"message\": \"Message validation failed\""	\
 	"}"
 
+/*
+ * The thread that owns an outbound websocket (outbound_session_handler_thread) drops
+ * session->ast_ws_session when the peer disconnects.  Everyone else (writers in
+ * session_write(), close requests) uses the pointer under the session lock, so the
+ * reader must clear it under the same lock: otherwise a write that fails because
+ * the peer just closed the connection dereferences a NULL pointer when it logs the
+ * failure, or writes to a websocket that has already been released.
+ */
+static void session_release_ws(struct ari_ws_session *session, int reason)
+{
+	ao2_lock(session);
+	session->connected = 0;
+	if (session->ast_ws_session) {
+		ast_websocket_close(session->ast_ws_session, reason);
+		/* Clean up the reference held by session_update() */
+		ast_websocket_unref(session->ast_ws_session);
+		session->ast_ws_session = NULL;
+	}
+	ao2_unlock(session);
+}
+
+/*! \brief Close the websocket if it is still there; returns 1 if there was one. */
+static int session_close_ws(struct ari_ws_session *session, int reason)
+{
+	int closed = 0;
+
+	ao2_lock(session);
+	if (session->ast_ws_session) {
+		ast_websocket_close(session->ast_ws_session, reason);
+		closed = 1;
+	}
+	ao2_unlock(session);
+	return closed;
+}
+
 static int session_write(struct ari_ws_session *session, struct ast_json *message)
 {
 	RAII_VAR(char *, str, NULL, ast_json_free);
@@ -102,7 +137,7 @@ static int session_write(struct ari_ws_session *session, struct ast_json *messag
 
 	if (ast_websocket_write_string(session->ast_ws_session, str)) {
 		ast_log(LOG_NOTICE, "Problem occurred during websocket write to %s, websocket closed\n",
-			ast_sockaddr_stringify(ast_websocket_remote_address(session->ast_ws_session)));
+			S_OR(session->remote_addr, ""));
 		return -1;
 	}
 	return 0;
@@ -290,8 +325,7 @@ void ari_handle_websocket(
 void ari_websocket_send_event(struct ari_ws_session *session,
 	const char *app_name, struct ast_json *message, int debug_app)
 {
-	char *remote_addr = session->ast_ws_session ? ast_sockaddr_stringify(
-			ast_websocket_remote_address(session->ast_ws_session)) : "";
+	const char *remote_addr = S_OR(session->remote_addr, "");
 	const char *msg_type, *msg_application;
 	SCOPE_ENTER(4, "%s: Dispatching message from Stasis app '%s'\n", remote_addr, app_name);
 
@@ -888,9 +922,8 @@ static int session_shutdown_cb(void *obj, void *arg, int flags)
 	ao2_bump(session);
 	session->closing = 1;
 	session_cleanup(session);
-	if (session->ast_ws_session) {
-		ast_debug(3, "%s: Closing websocket\n", session->session_id);
-		ast_websocket_close(session->ast_ws_session, 1000);
+	if (session_close_ws(session, 1000)) {
+		ast_debug(3, "%s: Closed websocket\n", session->session_id);
 	} else if (session->thread) {
 		ast_debug(3, "%s: Cancelling handler thread\n", session->session_id);
 		pthread_cancel(session->thread);
@@ -1026,7 +1059,10 @@ static void *outbound_session_handler_thread(void *obj)
 		 *
 		 * Note: session_update() bumps astws.
 		 */
-		session_update(session, astws, !already_sent_registers);
+		if (session_update(session, astws, !already_sent_registers)) {
+			/* session->ast_ws_session wasn't set so session_release_ws() can't close it. */
+			ast_websocket_close(astws, 1000);
+		}
 		already_sent_registers = 0;
 
 		/*
@@ -1042,11 +1078,7 @@ static void *outbound_session_handler_thread(void *obj)
 		if (!upgrade_headers) {
 			ast_log(LOG_WARNING, "%s: Failed to create upgrade header\n", session->session_id);
 			session->thread = 0;
-			session->connected = 0;
-			ast_websocket_close(astws, 1000);
-			/* Clean up the reference held by session_update() */
-			ast_websocket_unref(astws);
-			session->ast_ws_session = NULL;
+			session_release_ws(session, 1000);
 			break;
 		}
 
@@ -1065,11 +1097,7 @@ static void *outbound_session_handler_thread(void *obj)
 			ast_json_unref(msg);
 		}
 
-		session->connected = 0;
-		ast_websocket_close(session->ast_ws_session, AST_WEBSOCKET_STATUS_GOING_AWAY);
-		/* Clean up the reference held by session_update() */
-		ast_websocket_unref(session->ast_ws_session);
-		session->ast_ws_session = NULL;
+		session_release_ws(session, AST_WEBSOCKET_STATUS_GOING_AWAY);
 		if (session->closing) {
 			ast_debug(3, "%s: Websocket closing RC: %d\n",
 				session->session_id, (int)ao2_ref(session, 0));
@@ -1183,9 +1211,8 @@ static enum session_apply_result outbound_session_apply_config(
 	if (what_changed & ARI_OWC_NEEDS_RECONNECT) {
 		ast_debug(2, "%s: Reconnect required\n", new_owc_id);
 		apply_result = SESSION_APPLY_RECONNECT_REQUIRED;
-		if (session->ast_ws_session) {
-			ast_debug(2, "%s: Closing websocket\n", new_owc_id);
-			ast_websocket_close(session->ast_ws_session, 1000);
+		if (session_close_ws(session, 1000)) {
+			ast_debug(2, "%s: Closed websocket\n", new_owc_id);
 		}
 	}
 
@@ -1338,9 +1365,7 @@ static void *outbound_session_pc_close_thread(void *data)
 		(int)ao2_ref(session, 0));
 	usleep(STASIS_END_POST_WAIT_US);
 	session->closing = 1;
-	if (session->ast_ws_session) {
-		ast_websocket_close(session->ast_ws_session, 1000);
-	}
+	session_close_ws(session, 1000);
 	ast_debug(3, "%s: Websocket closed RC: %d\n", session->session_id,
 		(int)ao2_ref(session, 0));
 	return NULL;
@@ -1508,9 +1533,8 @@ static void outbound_sessions_load(const char *name)
 					session->session_id);
 				session->closing = 1;
 				session_cleanup(session);
-				if (session->ast_ws_session) {
-					ast_debug(3, "%s: Closing websocket\n", session->session_id);
-					ast_websocket_close(session->ast_ws_session, 1000);
+				if (session_close_ws(session, 1000)) {
+					ast_debug(3, "%s: Closed websocket\n", session->session_id);
 				} else if (session->thread) {
 					ast_debug(3, "%s: Cancelling handler thread\n", session->session_id);
 					pthread_cancel(session->thread);
