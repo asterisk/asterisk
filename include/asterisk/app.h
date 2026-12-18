@@ -1500,6 +1500,82 @@ int ast_safe_fork(int stop_reaper);
 void ast_safe_fork_cleanup(void);
 
 /*!
+ * \brief How ast_safe_spawn() sets up the child process
+ */
+enum ast_spawn_flags {
+	/*! Search PATH for programs named without a '/', as execvp() does */
+	AST_SPAWN_SEARCH_PATH = (1 << 0),
+	/*! Start the child in a new process group of its own, as setpgid(0, getpid()) */
+	AST_SPAWN_NEW_PGROUP = (1 << 1),
+	/*!
+	 * As ast_safe_fork(1): the caller waits for the child and then calls
+	 * ast_safe_fork_cleanup().  Without it the child is reaped automatically,
+	 * as with ast_safe_fork(0).
+	 */
+	AST_SPAWN_STOP_REAPER = (1 << 2),
+	/*! Normal scheduling for the child when Asterisk runs with high priority (-p) */
+	AST_SPAWN_PRIO_IF_HIGH = (1 << 3),
+	/*! Always normal scheduling for the child, as ast_set_priority(0) */
+	AST_SPAWN_PRIO_ALWAYS = (1 << 4),
+};
+
+/*!
+ * \brief Start a program, in place of ast_safe_fork() and exec
+ *
+ * With the asterisk.conf option use_posix_spawn enabled and a C library
+ * that supports it, the program is started with posix_spawn(), which does
+ * not copy the page tables of the whole Asterisk process the way fork()
+ * does.  Otherwise, or when a spawn cannot be set up, fork() and exec are
+ * used.  The child is set up the same way in both cases.
+ *
+ * The child is set up as ast_safe_fork() does it (capabilities, the signals
+ * it resets to their default, nothing blocked), plus what is given here.
+ * Only signals the C library reserves for itself can differ.
+ *
+ * Nothing is done in the child after fork() that is unsafe in a threaded
+ * process: the environment is built before fork().
+ *
+ * \param paths The programs to try, in this order, NULL terminated.  The
+ *        first one that can be executed is used (all with one fork()).
+ * \param argv Its arguments, NULL terminated
+ * \param env Environment variables to set in the child, as setenv() would:
+ *        NULL terminated name, value pairs.  NULL for none.
+ * \param fds fds[i] becomes file descriptor i in the child, -1 leaves
+ *        descriptor i as it is.  Applied in order, as dup2() calls.  May be
+ *        NULL.
+ * \param nfds The number of entries in fds.  Descriptors from nfds up are
+ *        closed in the child.
+ * \param dir Directory for the child to change to, or NULL
+ * \param flags AST_SPAWN_* flags
+ *
+ * \return pid of the child, once it has executed the program.  Without
+ *         AST_SPAWN_STOP_REAPER it is reaped automatically.  With it the
+ *         caller waits for it and then calls ast_safe_fork_cleanup().
+ * \retval -1 none of the programs could be started, errno says why.
+ *         Nothing is left to clean up.
+ */
+pid_t ast_safe_spawn(const char *const paths[], char *const argv[], const char *const env[],
+	const int *fds, int nfds, const char *dir, unsigned int flags);
+
+/*!
+ * \brief setenv() for Asterisk's own environment
+ *
+ * ast_safe_spawn() reads Asterisk's environment in this process to build the
+ * child's.  setenv() and unsetenv() in another thread at the same time can
+ * make that read unsafe (glibc can move or free the array).  This waits
+ * until no program is being started.  setenv() and unsetenv() themselves
+ * cannot be used in Asterisk code (see asterisk.h); never call this in a
+ * child after fork().
+ */
+int ast_setenv(const char *name, const char *value, int overwrite);
+
+/*!
+ * \brief unsetenv() for Asterisk's own environment while Asterisk runs
+ * \see ast_setenv()
+ */
+int ast_unsetenv(const char *name);
+
+/*!
  * \brief Common routine to parse time lengths, with optional time unit specifier
  * \param[in] timestr String to parse
  * \param[in] defunit Default unit type

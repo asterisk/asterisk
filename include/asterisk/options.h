@@ -218,6 +218,9 @@ extern unsigned int ast_option_rtpptdynamic;
 
 extern int ast_option_disable_remote_console_shell;
 
+/*! Start external programs with posix_spawn() instead of fork() (asterisk.conf use_posix_spawn) */
+extern int ast_option_use_posix_spawn;
+
 #if defined(__cplusplus) || defined(c_plusplus)
 }
 #endif

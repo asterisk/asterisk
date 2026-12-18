@@ -580,7 +580,7 @@ static int load_odbc_config(void)
 	for (cat = ast_category_browse(config, NULL); cat; cat=ast_category_browse(config, cat)) {
 		if (!strcasecmp(cat, "ENV")) {
 			for (v = ast_variable_browse(config, cat); v; v = v->next) {
-				setenv(v->name, v->value, 1);
+				ast_setenv(v->name, v->value, 1);
 				ast_log(LOG_NOTICE, "Adding ENV var: %s=%s\n", v->name, v->value);
 			}
 		} else {

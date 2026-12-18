@@ -84,63 +84,58 @@ static char *app = "MP3Player";
 
 static int mp3play(const char *filename, unsigned int sampling_rate, int fd)
 {
-	int res;
+	/* stdout to fd, the other descriptors above stderr closed */
+	int fds[] = { -1, fd, -1 };
+	/* Most commonly installed in /usr/local/bin, many places have it in /usr/bin, else PATH */
+	const char *paths[] = { LOCAL_MPG_123, MPG_123, "mpg123", NULL };
 	char sampling_rate_str[8];
-
-	res = ast_safe_fork(0);
-	if (res < 0)
-		ast_log(LOG_WARNING, "Fork failed\n");
-	if (res) {
-		return res;
-	}
-	if (ast_opt_high_priority)
-		ast_set_priority(0);
-
-	dup2(fd, STDOUT_FILENO);
-	ast_close_fds_above_n(STDERR_FILENO);
+	char buffer_size_str[8];
+	char *argv[16];
+	int argc = 0;
+	pid_t pid;
 
 	snprintf(sampling_rate_str, 8, "%u", sampling_rate);
 
-	/* Execute mpg123, but buffer if it's a net connection */
-	if (!strncasecmp(filename, "http://", 7) && strstr(filename, ".m3u")) {
-	    char buffer_size_str[8];
-	    snprintf(buffer_size_str, 8, "%u", (int) 0.5*2*sampling_rate/1000); /* 0.5 seconds for a live stream */
-		/* Most commonly installed in /usr/local/bin */
-	    execl(LOCAL_MPG_123, "mpg123", "-e", "s16", "-q", "-s", "-b", buffer_size_str, "-f", "8192", "--mono", "-r", sampling_rate_str, "-@", filename, (char *)NULL);
-		/* But many places has it in /usr/bin */
-	    execl(MPG_123, "mpg123", "-e", "s16", "-q", "-s", "-b", buffer_size_str, "-f", "8192", "--mono", "-r", sampling_rate_str, "-@", filename, (char *)NULL);
-		/* As a last-ditch effort, try to use PATH */
-	    execlp("mpg123", "mpg123", "-e", "s16", "-q", "-s", "-b", buffer_size_str, "-f", "8192", "--mono", "-r", sampling_rate_str, "-@", filename, (char *)NULL);
+	argv[argc++] = "mpg123";
+	argv[argc++] = "-e";
+	argv[argc++] = "s16";
+	argv[argc++] = "-q";
+	if (!strncasecmp(filename, "http://", 7)) {
+		/* Buffer if it's a net connection */
+		argv[argc++] = "-s";
+		argv[argc++] = "-b";
+		if (strstr(filename, ".m3u")) {
+			snprintf(buffer_size_str, 8, "%u", (int) 0.5*2*sampling_rate/1000); /* 0.5 seconds for a live stream */
+		} else {
+			snprintf(buffer_size_str, 8, "%u", 6*2*sampling_rate/1000); /* 6 seconds for a remote MP3 file */
+		}
+		argv[argc++] = buffer_size_str;
+	} else if (strstr(filename, ".m3u")) {
+		argv[argc++] = "-z";
+		argv[argc++] = "-s";
+	} else {
+		argv[argc++] = "-s";
+		/* For a local file /usr/bin is tried first */
+		paths[0] = MPG_123;
+		paths[1] = LOCAL_MPG_123;
 	}
-	else if (!strncasecmp(filename, "http://", 7)) {
-	    char buffer_size_str[8];
-	    snprintf(buffer_size_str, 8, "%u", 6*2*sampling_rate/1000); /* 6 seconds for a remote MP3 file */
-		/* Most commonly installed in /usr/local/bin */
-	    execl(LOCAL_MPG_123, "mpg123", "-e", "s16", "-q", "-s", "-b", buffer_size_str, "-f", "8192", "--mono", "-r", sampling_rate_str, filename, (char *)NULL);
-		/* But many places has it in /usr/bin */
-	    execl(MPG_123, "mpg123", "-e", "s16", "-q", "-s", "-b", buffer_size_str, "-f", "8192", "--mono", "-r", sampling_rate_str, filename, (char *)NULL);
-		/* As a last-ditch effort, try to use PATH */
-	    execlp("mpg123", "mpg123", "-e", "s16", "-q", "-s", "-b", buffer_size_str, "-f", "8192", "--mono", "-r", sampling_rate_str, filename, (char *)NULL);
+	argv[argc++] = "-f";
+	argv[argc++] = "8192";
+	argv[argc++] = "--mono";
+	argv[argc++] = "-r";
+	argv[argc++] = sampling_rate_str;
+	if (strstr(filename, ".m3u")) {
+		argv[argc++] = "-@";
 	}
-	else if (strstr(filename, ".m3u")) {
-		/* Most commonly installed in /usr/local/bin */
-	    execl(LOCAL_MPG_123, "mpg123", "-e", "s16", "-q", "-z", "-s", "-f", "8192", "--mono", "-r", sampling_rate_str, "-@", filename, (char *)NULL);
-		/* But many places has it in /usr/bin */
-	    execl(MPG_123, "mpg123", "-e", "s16", "-q", "-z", "-s", "-f", "8192", "--mono", "-r", sampling_rate_str, "-@", filename, (char *)NULL);
-		/* As a last-ditch effort, try to use PATH */
-	    execlp("mpg123", "mpg123", "-e", "s16", "-q", "-z", "-s",  "-f", "8192", "--mono", "-r", sampling_rate_str, "-@", filename, (char *)NULL);
+	argv[argc++] = (char *) filename;
+	argv[argc] = NULL;
+
+	pid = ast_safe_spawn(paths, argv, NULL, fds, ARRAY_LEN(fds), NULL,
+		AST_SPAWN_PRIO_IF_HIGH | AST_SPAWN_SEARCH_PATH);
+	if (pid < 0) {
+		ast_log(LOG_WARNING, "Execute of mpg123 failed: %s\n", strerror(errno));
 	}
-	else {
-		/* Most commonly installed in /usr/local/bin */
-	    execl(MPG_123, "mpg123", "-e", "s16", "-q", "-s", "-f", "8192", "--mono", "-r", sampling_rate_str, filename, (char *)NULL);
-		/* But many places has it in /usr/bin */
-	    execl(LOCAL_MPG_123, "mpg123", "-e", "s16", "-q", "-s", "-f", "8192", "--mono", "-r", sampling_rate_str, filename, (char *)NULL);
-		/* As a last-ditch effort, try to use PATH */
-	    execlp("mpg123", "mpg123", "-e", "s16", "-q", "-s", "-f", "8192", "--mono", "-r", sampling_rate_str, filename, (char *)NULL);
-	}
-	/* Can't use ast_log since FD's are closed */
-	fprintf(stderr, "Execute of mpg123 failed\n");
-	_exit(0);
+	return pid;
 }
 
 static int timed_read(int fd, void *data, int datalen, int timeout, int pid)
