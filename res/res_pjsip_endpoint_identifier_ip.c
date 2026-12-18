@@ -32,6 +32,10 @@
 #include "asterisk/acl.h"
 #include "asterisk/manager.h"
 #include "res_pjsip/include/res_pjsip_private.h"
+#include <arpa/nameser.h>
+#include "asterisk/dns_query_set.h"
+#include "asterisk/dns_core.h"
+#include "asterisk/dns_srv.h"
 
 /*** DOCUMENTATION
 	<configInfo name="res_pjsip_endpoint_identifier_ip" language="en_US">
@@ -414,67 +418,164 @@ static struct ast_sip_endpoint_identifier request_identifier = {
 /*! \brief Helper function which performs a host lookup and adds result to identify match */
 static int ip_identify_match_host_lookup(struct ip_identify_match *identify, const char *host, int *resolved)
 {
-	struct ast_sockaddr *addrs;
-	int num_addrs = 0, error = 0, i;
+	struct ast_dns_query_set *query_set;
+	char *hostname = NULL;
+	char *port = NULL;
+	int error = 0;
 	int results = 0;
+	size_t q_idx, q_count;
 
-	num_addrs = ast_sockaddr_resolve(&addrs, host, 0, AST_AF_UNSPEC);
-	if (!num_addrs) {
+	if (resolved) {
+		*resolved = 0;
+	}
+
+	if (!ast_sockaddr_split_hostport(ast_strdupa(host), &hostname, &port, 0)) {
 		return -1;
 	}
-	*resolved = 1;
 
-	for (i = 0; i < num_addrs; ++i) {
-		/* Check if the address is already in the list, if so don't add it again */
-		if (identify->matches && (ast_apply_ha(identify->matches, &addrs[i]) != AST_SENSE_ALLOW)) {
-			continue;
-		}
-
-		/* We deny what we actually want to match because there is an implicit permit all rule for ACLs */
-		identify->matches = ast_append_ha_with_port("d", ast_sockaddr_stringify(&addrs[i]), identify->matches, &error);
-
-		if (!identify->matches || error) {
-			results = -1;
-			break;
-		}
-
-		results += 1;
+	query_set = ast_dns_query_set_create();
+	if (!query_set) {
+		return -1;
 	}
 
-	ast_free(addrs);
+	if (ast_dns_query_set_add(query_set, hostname, ns_t_a, ns_c_in) ||
+		ast_dns_query_set_add(query_set, hostname, ns_t_aaaa, ns_c_in)) {
+		ao2_ref(query_set, -1);
+		return -1;
+	}
 
+	if (ast_query_set_resolve(query_set)) {
+		ao2_ref(query_set, -1);
+		return -1;
+	}
+
+	q_count = ast_dns_query_set_num_queries(query_set);
+
+	for (q_idx = 0; q_idx < q_count; ++q_idx) {
+		const struct ast_dns_query *query = ast_dns_query_set_get(query_set, q_idx);
+		const struct ast_dns_result *result = query ? ast_dns_query_get_result(query) : NULL;
+		const struct ast_dns_record *record = result ? ast_dns_result_get_records(result) : NULL;
+
+		for (; record; record = ast_dns_record_get_next(record)) {
+			int rr_type = ast_dns_record_get_rr_type(record);
+			const char *data = ast_dns_record_get_data(record);
+			char addr_str[INET6_ADDRSTRLEN];
+			char ha_str[AST_SOCKADDR_BUFLEN];
+			struct ast_sockaddr addr;
+
+			if (!data) {
+				continue;
+			}
+
+			if (rr_type == ns_t_a) {
+				if (!inet_ntop(AF_INET, data, addr_str, sizeof(addr_str))) {
+					continue;
+				}
+				if (!ast_strlen_zero(port)) {
+ 					snprintf(ha_str, sizeof(ha_str), "%s:%s", addr_str, port);
+ 				} else {
+ 					ast_copy_string(ha_str, addr_str, sizeof(ha_str));
+ 				}
+			} else if (rr_type == ns_t_aaaa) {
+				if (!inet_ntop(AF_INET6, data, addr_str, sizeof(addr_str))) {
+					continue;
+				}
+				if (!ast_strlen_zero(port)) {
+ 					snprintf(ha_str, sizeof(ha_str), "[%s]:%s", addr_str, port);
+ 				} else {
+ 					ast_copy_string(ha_str, addr_str, sizeof(ha_str));
+ 				}
+			} else {
+				continue;
+			}
+
+			if (!ast_sockaddr_parse(&addr, ha_str, 0)) {
+				continue;
+			}
+			
+			/* Check if the address is already in the list, if so don't add it again */
+			if (identify->matches && (ast_apply_ha(identify->matches, &addr) != AST_SENSE_ALLOW)) {
+				continue;
+			}
+			/*We deny what we actually want to match because there is an implicit permit all rule for ACLs */
+			identify->matches = ast_append_ha_with_port("d", ha_str, identify->matches, &error);
+
+			if (!identify->matches || error) {
+				results = -1;
+				goto done;
+			}
+
+			results += 1;
+		}
+	}
+
+	if (resolved && results > 0) {
+		*resolved = 1;
+	}
+done:
+	ao2_ref(query_set, -1);
 	return results;
 }
 
 /*! \brief Helper function which performs an SRV lookup and then resolves the hostname */
-static int ip_identify_match_srv_lookup(struct ip_identify_match *identify, const char *prefix, const char *host, int results,
-	int *resolved)
+static int ip_identify_match_srv_lookup(struct ip_identify_match *identify, const char *prefix, const char *host,
+	int results, int *resolved)
 {
 	char service[NI_MAXHOST];
-	struct srv_context *context = NULL;
-	int srv_ret;
-	const char *srvhost;
-	unsigned short srvport;
+	struct ast_dns_result *result = NULL;
+	const struct ast_dns_record *record;
+	int written;
+	int res;
+	unsigned int rcode;
 
-	snprintf(service, sizeof(service), "%s.%s", prefix, host);
+	written = snprintf(service, sizeof(service), "%s.%s", prefix, host);
+	if (written < 0 || (size_t)written >= sizeof(service)) {
+		ast_log(LOG_WARNING, "SRV service name truncated: prefix=%s host=%s\n", prefix, host);
+		return results;
+	}
 
-	while (!(srv_ret = ast_srv_lookup(&context, service, &srvhost, &srvport))) {
+	res = ast_dns_resolve(service, T_SRV, C_IN, &result);
+	if (res || !result) {
+		if (result) {
+			ast_dns_result_free(result);
+		}
+		return results;
+	}
+
+	rcode = ast_dns_result_get_rcode(result);
+	if (rcode != ns_r_noerror) {
+		if (rcode == ns_r_nxdomain) {
+			ast_debug(1, "SRV lookup returned NXDOMAIN for %s\n", service);
+		} else {
+			ast_log(LOG_WARNING, "SRV lookup failed for %s: rcode=%u\n",
+				service, rcode);
+		}
+		ast_dns_result_free(result);
+		return results;
+	}
+
+	for (record = ast_dns_result_get_records(result); record;
+		record = ast_dns_record_get_next(record)) {
+		const char *srvhost;
 		int hosts;
 
-		/* In the case of the SRV lookup we don't care if it fails, we will output a log message
-		 * when we fallback to a normal lookup.
-		 */
+		if (ast_dns_record_get_rr_type(record) != T_SRV) {
+			continue;
+		}
+
+		srvhost = ast_dns_srv_get_host(record);
+		if (ast_strlen_zero(srvhost)) {
+			continue;
+		}
 		hosts = ip_identify_match_host_lookup(identify, srvhost, resolved);
 		if (hosts == -1) {
 			results = -1;
 			break;
-		} else {
-			results += hosts;
 		}
+		results += hosts;
 	}
 
-	ast_srv_cleanup(&context);
-
+	ast_dns_result_free(result);
 	return results;
 }
 
