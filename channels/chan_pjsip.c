@@ -1077,6 +1077,8 @@ static struct ast_frame *chan_pjsip_read_stream(struct ast_channel *ast)
 	return f;
 }
 
+static void send_deferred_progress(struct ast_channel *ast, struct ast_sip_channel_pvt *channel);
+
 static int chan_pjsip_write_stream(struct ast_channel *ast, int stream_num, struct ast_frame *frame)
 {
 	struct ast_sip_channel_pvt *channel = ast_channel_tech_pvt(ast);
@@ -1094,6 +1096,8 @@ static int chan_pjsip_write_stream(struct ast_channel *ast, int stream_num, stru
 
 	switch (frame->frametype) {
 	case AST_FRAME_VOICE:
+		/* Ahead of the media lookup, which finds nothing until the SDP is negotiated */
+		send_deferred_progress(ast, channel);
 		if (!media) {
 			return 0;
 		} else if (media->type != AST_MEDIA_TYPE_AUDIO) {
@@ -1475,6 +1479,35 @@ static int indicate(void *data)
 	return 0;
 }
 
+/*!
+ * \brief Send the 183 Session Progress held back by defer_183_until_media
+ * \note Called with the channel locked
+ */
+static void send_deferred_progress(struct ast_channel *ast, struct ast_sip_channel_pvt *channel)
+{
+	struct chan_pjsip_pvt *pvt = channel->pvt;
+	struct ast_sip_session *session = channel->session;
+	struct indicate_data *ind_data;
+
+	if (!session->endpoint->defer_183_until_media || pvt->progress_sent
+		|| ast_channel_state(ast) == AST_STATE_UP
+		|| !session->inv_session || session->inv_session->role != PJSIP_ROLE_UAS) {
+		return;
+	}
+
+	pvt->progress_sent = 1;
+	ind_data = indicate_data_alloc(session, AST_CONTROL_PROGRESS, 183, NULL, 0);
+	if (!ind_data) {
+		ast_log(LOG_ERROR, "%s: Couldn't alloc indicate data\n", ast_channel_name(ast));
+		return;
+	}
+	if (ast_sip_push_task(session->serializer, indicate, ind_data)) {
+		ast_log(LOG_ERROR, "%s: Cannot send response code 183 to endpoint %s. Could not queue task properly\n",
+			ast_channel_name(ast), ast_sorcery_object_get_id(session->endpoint));
+		ao2_cleanup(ind_data);
+	}
+}
+
 /*! \brief Send SIP INFO with video update request */
 static int transmit_info_with_vidupdate(void *data)
 {
@@ -1774,7 +1807,15 @@ static int chan_pjsip_indicate(struct ast_channel *ast, int condition, const voi
 	switch (condition) {
 	case AST_CONTROL_RINGING:
 		if (ast_channel_state(ast) == AST_STATE_RING) {
-			if (channel->session->endpoint->inband_progress ||
+			if (channel->session->endpoint->defer_183_until_media) {
+				struct chan_pjsip_pvt *pvt = channel->pvt;
+
+				/* One 180, whether progress or ringing came first */
+				if (!pvt->ringing_sent) {
+					pvt->ringing_sent = 1;
+					response_code = 180;
+				}
+			} else if (channel->session->endpoint->inband_progress ||
 				(channel->session->inv_session && channel->session->inv_session->neg &&
 				pjmedia_sdp_neg_get_state(channel->session->inv_session->neg) == PJMEDIA_SDP_NEG_STATE_DONE)) {
 				res = -1;
@@ -1821,7 +1862,17 @@ static int chan_pjsip_indicate(struct ast_channel *ast, int condition, const voi
 		break;
 	case AST_CONTROL_PROGRESS:
 		if (ast_channel_state(ast) != AST_STATE_UP) {
-			response_code = 183;
+			struct chan_pjsip_pvt *pvt = channel->pvt;
+
+			if (channel->session->endpoint->defer_183_until_media) {
+				/* 180 in place of 183; the 183 goes once, with the first media frame */
+				if (!pvt->progress_sent && ast_channel_state(ast) == AST_STATE_RING && !pvt->ringing_sent) {
+					pvt->ringing_sent = 1;
+					response_code = 180;
+				}
+			} else {
+				response_code = 183;
+			}
 		} else {
 			res = -1;
 		}

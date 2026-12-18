@@ -1944,6 +1944,27 @@
 						option allows the 'Q.850' Reason header to be suppressed.</para>
 					</description>
 				</configOption>
+				<configOption name="defer_183_until_media" default="no">
+					<since>
+						<version>22.13.0</version>
+						<version>23.7.0</version>
+						<version>24.1.0</version>
+					</since>
+					<synopsis>Send 183 Session Progress only with the first media frame</synopsis>
+					<description><para>
+						When set to <literal>yes</literal>, chan_pjsip sends a 180 Ringing
+						without SDP when told to indicate progress on an incoming call,
+						and holds back the 183 Session Progress with SDP until the first
+						audio frame is written to the endpoint before answer. The 183 is
+						sent only once. Ringing is indicated with a single 180 Ringing,
+						and <literal>inband_progress</literal> is ignored.
+					</para><para>
+						The caller then hears local ringback instead of silence when the
+						callee sends a 183 with SDP long before any media. This emulates
+						chan_sip with <literal>progressinband=never</literal> and
+						<literal>prematuremedia=no</literal>.
+					</para></description>
+				</configOption>
 				<configOption name="ignore_183_without_sdp" default="no">
 					<since>
 						<version>13.26.0</version>
