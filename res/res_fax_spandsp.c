@@ -553,6 +553,51 @@ static int spandsp_modems(struct ast_fax_session_details *details)
 #endif
 	}
 
+	/* Enforce the 'minrate' and 'maxrate' options by restricting modems that only
+	 * support speeds higher or lower than desired.
+	 *
+	 * Since these settings can be adjusted per call using the FAXOPT function, we need to
+	 * check these per call, not just at configuration time.
+	 */
+
+	/* Enforce minrate: */
+	if (details->modems & T30_SUPPORT_V27TER && details->minrate > 4800) {
+		modems &= ~T30_SUPPORT_V27TER;
+		ast_log(LOG_NOTICE, "Disabling V27 modem support because minrate=%d (>4800)\n", details->minrate);
+	}
+	if (details->modems & T30_SUPPORT_V29 && details->minrate > 9600) {
+		modems &= ~T30_SUPPORT_V29;
+		ast_log(LOG_NOTICE, "Disabling V29 modem support because minrate=%d (>9600)\n", details->minrate);
+	}
+	if (details->modems & T30_SUPPORT_V17 && details->minrate > 14400) {
+		modems &= ~T30_SUPPORT_V17;
+		ast_log(LOG_NOTICE, "Disabling V29 modem support because minrate=%d (>14.4)\n", details->minrate);
+	}
+
+	/* Enforce maxrate: */
+	if (details->modems & T30_SUPPORT_V27TER && details->maxrate < 4800) {
+		modems &= ~T30_SUPPORT_V27TER;
+		ast_log(LOG_NOTICE, "Disabling V27 modem support because maxrate=%d (<4800)\n", details->maxrate);
+	}
+	if (details->modems & T30_SUPPORT_V29 && details->maxrate < 9600) {
+		modems &= ~T30_SUPPORT_V29;
+		ast_log(LOG_NOTICE, "Disabling V29 modem support because maxrate=%d (<9600)\n", details->maxrate);
+	}
+	if (details->modems & T30_SUPPORT_V17 && details->maxrate < 14400) {
+		modems &= ~T30_SUPPORT_V17;
+		ast_log(LOG_NOTICE, "Disabling V17 modem support because maxrate=%d (<14.4)\n", details->maxrate);
+	}
+#if defined(T30_SUPPORT_V34)
+	if (details->modems & T30_SUPPORT_V34 && details->maxrate < 33600) {
+		modems &= ~T30_SUPPORT_V34;
+#elif defined(T30_SUPPORT_V34HDX)
+	if (details->modems & T30_SUPPORT_V34HDX && details->maxrate < 33600) {
+		modems &= ~T30_SUPPORT_V34HDX;
+#else
+	if (0) {
+#endif
+		ast_log(LOG_NOTICE, "Disabling V34 modem support because maxrate=%d (<33.6)\n", details->maxrate);
+	}
 	return modems;
 }
 
