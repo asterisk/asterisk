@@ -212,12 +212,15 @@ static struct ast_json *session_read(struct ari_ws_session *session)
 		enum ast_websocket_opcode opcode;
 		int fragmented;
 
-		res = ast_wait_for_input(
-			ast_websocket_fd(session->ast_ws_session), -1);
+		res = ast_websocket_wait_for_input(session->ast_ws_session, -1);
 
 		if (res <= 0) {
-			ast_log(LOG_WARNING, "WebSocket poll error: %s\n",
-				strerror(errno));
+			if (session->closing) {
+				ast_debug(3, "%s: Websocket closing\n", session->session_id);
+			} else {
+				ast_log(LOG_WARNING, "WebSocket poll error: %s\n",
+					strerror(errno));
+			}
 			return NULL;
 		}
 
