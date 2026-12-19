@@ -3199,10 +3199,16 @@ int ast_sip_contact_to_str(void *object, void *arg, int flags);
  * \brief For every aor in the comma separated aors string call the
  *        given 'on_aor' handler.
  *
+ * The 'on_aor' handler must return 0 to continue iterating through the
+ * list. Returning non-zero stops the iteration and causes this function
+ * to return -1. A handler that does not want to stop iteration must
+ * therefore always return 0.
+ *
  * \param aors a comma separated list of aors
- * \param on_aor callback for each aor
+ * \param on_aor callback for each aor; return 0 to continue, non-zero to stop
  * \param arg user data passed to handler
- * \retval 0 Success, non-zero on failure
+ * \retval 0 Success
+ * \retval -1 The 'on_aor' handler returned non-zero
  */
 int ast_sip_for_each_aor(const char *aors, ao2_callback_fn on_aor, void *arg);
 
