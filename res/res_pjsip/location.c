@@ -329,7 +329,7 @@ static int gather_contacts_for_aor(void *obj, void *arg, int flags)
 	ao2_callback(aor_contacts, OBJ_MULTIPLE | OBJ_NODATA, cli_contact_populate_container,
 		container);
 	ao2_ref(aor_contacts, -1);
-	return CMP_MATCH;
+	return 0;
 }
 
 struct ao2_container *ast_sip_location_retrieve_contacts_from_aor_list(const char *aor_list)
