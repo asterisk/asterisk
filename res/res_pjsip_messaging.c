@@ -644,14 +644,24 @@ static struct message_response_data *message_response_data_create(
 	return resp_data;
 }
 
-static void update_content_type(pjsip_tx_data *tdata, struct ast_msg *msg, struct ast_sip_body *body)
+/*!
+ * \internal
+ * \brief Set a message body's type/subtype from a Content-Type string.
+ *
+ * \return The fully parsed media type (allocated from tdata's pool, including
+ *         any media type parameters such as charset), or NULL when no usable
+ *         Content-Type was supplied. The returned pointer lets the caller
+ *         reattach the parameters to the SIP body once it is built, since
+ *         struct ast_sip_body only carries the type and subtype.
+ */
+static pjsip_media_type *update_content_type(pjsip_tx_data *tdata, const char *content_type, struct ast_sip_body *body)
 {
 	static const pj_str_t CONTENT_TYPE = { "Content-Type", sizeof("Content-Type") - 1 };
 
-	const char *content_type = ast_msg_get_var(msg, pj_strbuf(&CONTENT_TYPE));
-	if (content_type) {
+	if (!ast_strlen_zero(content_type)) {
 		pj_str_t type, subtype;
 		pjsip_ctype_hdr *parsed;
+		pjsip_media_type *media_type;
 
 		/* Let pjsip do the parsing for us */
 		parsed = pjsip_parse_hdr(tdata->pool, &CONTENT_TYPE,
@@ -661,7 +671,7 @@ static void update_content_type(pjsip_tx_data *tdata, struct ast_msg *msg, struc
 		if (!parsed) {
 			ast_log(LOG_WARNING, "Failed to parse '%s' as a content type. Using text/plain\n",
 				content_type);
-			return;
+			return NULL;
 		}
 
 		/* We need to turn type and subtype into zero-terminated strings */
@@ -670,7 +680,21 @@ static void update_content_type(pjsip_tx_data *tdata, struct ast_msg *msg, struc
 
 		body->type = pj_strbuf(&type);
 		body->subtype = pj_strbuf(&subtype);
+
+		/*
+		 * parsed->media still points into the stack buffer that was handed
+		 * to the parser, which is gone once this function returns.  Deep
+		 * copy the media type (type, subtype and any parameters such as
+		 * charset) into tdata's pool so the caller can reattach it to the
+		 * body, with its parameters, after the body has been built.
+		 */
+		media_type = pj_pool_alloc(tdata->pool, sizeof(*media_type));
+		pjsip_media_type_cp(tdata->pool, media_type, &parsed->media);
+
+		return media_type;
 	}
+
+	return NULL;
 }
 
 /* Forward declaration for callback */
@@ -690,6 +714,7 @@ static int send_message_to_uri(struct message_response_data *resp_data, const ch
 	pjsip_tx_data *tdata;
 	struct message_response_data *new_resp_data;
 	struct ast_sip_endpoint *endpoint;
+	pjsip_media_type *media_type;
 	struct ast_sip_body body = {
 		.type = "text",
 		.subtype = "plain",
@@ -722,22 +747,23 @@ static int send_message_to_uri(struct message_response_data *resp_data, const ch
 		ast_sip_update_from(tdata, resp_data->from);
 	}
 
-	/* Parse and set content type if provided */
-	if (!ast_strlen_zero(resp_data->content_type)) {
-		char *type_copy = ast_strdupa(resp_data->content_type);
-		char *subtype = strchr(type_copy, '/');
-		if (subtype) {
-			*subtype = '\0';
-			subtype++;
-			body.type = type_copy;
-			body.subtype = subtype;
-		}
-	}
+	/* Parse and set content type if provided, keeping any parameters */
+	media_type = update_content_type(tdata, resp_data->content_type, &body);
+
 	ast_sip_add_body(tdata, &body);
 	if (!tdata->msg->body) {
 		pjsip_tx_data_dec_ref(tdata);
 		ast_log(LOG_ERROR, "Could not add body to redirect request on endpoint '%s'.\n", ast_sorcery_object_get_id(endpoint));
 		return -1;
+	}
+
+	/*
+	 * ast_sip_add_body() builds the body from the type and subtype only, so
+	 * reattach the full media type, with its parameters, to the body's
+	 * content type.
+	 */
+	if (media_type) {
+		pjsip_media_type_cp(tdata->pool, &tdata->msg->body->content_type, media_type);
 	}
 
 	/* Create new callback data - the redirect state is passed along */
@@ -914,6 +940,7 @@ static int msg_send(void *data)
 
 	pjsip_hdr *contact;
 	pjsip_tx_data *tdata;
+	pjsip_media_type *media_type;
 	RAII_VAR(char *, uri, NULL, ast_free);
 	RAII_VAR(struct ast_sip_endpoint *, endpoint, NULL, ao2_cleanup);
 	RAII_VAR(struct ast_str *, content_type_buf , ast_str_create(128), ast_free);
@@ -1018,13 +1045,23 @@ static int msg_send(void *data)
 	}
 #endif
 
-	update_content_type(tdata, mdata->msg, &body);
+	media_type = update_content_type(tdata, ast_msg_get_var(mdata->msg, "Content-Type"), &body);
 
 	ast_sip_add_body(tdata, &body);
 	if (!tdata->msg->body) {
 		pjsip_tx_data_dec_ref(tdata);
 		ast_log(LOG_ERROR, "PJSIP MESSAGE - Could not add body to request\n");
 		return -1;
+	}
+
+	/*
+	 * ast_sip_add_body() builds the body from the type and subtype only, so
+	 * any Content-Type parameters (for example charset) supplied through
+	 * MESSAGE_DATA(Content-Type) are dropped. Copy the fully parsed media
+	 * type, with its parameters, back onto the body's content type.
+	 */
+	if (media_type) {
+		pjsip_media_type_cp(tdata->pool, &tdata->msg->body->content_type, media_type);
 	}
 
 	/*
@@ -1056,8 +1093,23 @@ static int msg_send(void *data)
 		to_uri = "";
 	}
 
-	/* Build content type string */
-	ast_str_set(&content_type_buf, 0, "%s/%s", body.type, body.subtype);
+	/*
+	 * Build content type string. Use the parsed media type when available so
+	 * its parameters (for example charset) are kept, and a MESSAGE that is
+	 * redirected still carries them; fall back to type/subtype otherwise.
+	 */
+	if (media_type) {
+		char media_type_str[256];
+		int media_type_len = pjsip_media_type_print(media_type_str, sizeof(media_type_str), media_type);
+
+		if (media_type_len > 0) {
+			ast_str_set(&content_type_buf, 0, "%.*s", media_type_len, media_type_str);
+		} else {
+			ast_str_set(&content_type_buf, 0, "%s/%s", body.type, body.subtype);
+		}
+	} else {
+		ast_str_set(&content_type_buf, 0, "%s/%s", body.type, body.subtype);
+	}
 
 	/* Create callback data */
 	resp_data = message_response_data_create(endpoint, from_uri, to_uri,
