@@ -1585,6 +1585,117 @@ const char *ast_msg_data_get_attribute(struct ast_msg_data *msg,
 	return "";
 }
 
+struct ast_control_message_payload *ast_json_to_control_payload(
+	struct ast_json *blob, enum ast_control_message_kind kind)
+{
+	struct ast_control_message_payload *payload;
+	char *json_text;
+	size_t json_len;
+
+	if (!blob) {
+		return NULL;
+	}
+
+	json_text = ast_json_dump_string(blob);
+	if (!json_text) {
+		return NULL;
+	}
+	json_len = strlen(json_text);
+
+	payload = ast_calloc(1, sizeof(*payload) + json_len);
+	if (!payload) {
+		ast_json_free(json_text);
+		return NULL;
+	}
+
+	payload->kind = kind;
+	payload->json_len = json_len;
+	memcpy(payload->json, json_text, json_len);
+	ast_json_free(json_text);
+
+	return payload;
+}
+
+struct ast_control_message_payload *ast_msg_data_to_control_payload(
+	struct ast_msg_data *msg, enum ast_control_message_kind kind)
+{
+	struct ast_control_message_payload *payload;
+	struct ast_json *root;
+
+	root = ast_json_pack("{s: s, s: s, s: s, s: s, s: s, s: s}",
+		"request_id", ast_msg_data_get_attribute(msg, AST_MSG_DATA_ATTR_REQUEST_ID),
+		"requester", ast_msg_data_get_attribute(msg, AST_MSG_DATA_ATTR_REQUESTER),
+		"to", ast_msg_data_get_attribute(msg, AST_MSG_DATA_ATTR_TO),
+		"from", ast_msg_data_get_attribute(msg, AST_MSG_DATA_ATTR_FROM),
+		"content_type", ast_msg_data_get_attribute(msg, AST_MSG_DATA_ATTR_CONTENT_TYPE),
+		"body", ast_msg_data_get_attribute(msg, AST_MSG_DATA_ATTR_BODY));
+	if (!root) {
+		return NULL;
+	}
+
+	payload = ast_json_to_control_payload(root, kind);
+	ast_json_unref(root);
+
+	return payload;
+}
+
+struct ast_msg_data *ast_msg_data_from_control_payload(
+	const struct ast_control_message_payload *payload, size_t datalen)
+{
+	struct ast_msg_data_attribute attrs[__AST_MSG_DATA_ATTR_LAST];
+	size_t attr_count = 0;
+	struct ast_json *root;
+	struct ast_json_error error;
+	char *json_text;
+	struct ast_msg_data *msg;
+	const char *value;
+	const char *keys[] = { "to", "from", "content_type", "body", "request_id", "requester" };
+	enum ast_msg_data_attribute_type types[] = {
+		AST_MSG_DATA_ATTR_TO, AST_MSG_DATA_ATTR_FROM, AST_MSG_DATA_ATTR_CONTENT_TYPE,
+		AST_MSG_DATA_ATTR_BODY, AST_MSG_DATA_ATTR_REQUEST_ID, AST_MSG_DATA_ATTR_REQUESTER,
+	};
+	size_t i;
+
+	if (!payload || datalen < sizeof(*payload)
+		|| datalen - sizeof(*payload) < payload->json_len) {
+		return NULL;
+	}
+
+	json_text = ast_strndup(payload->json, payload->json_len);
+	if (!json_text) {
+		return NULL;
+	}
+	root = ast_json_load_string(json_text, &error);
+	ast_free(json_text);
+	if (!root) {
+		return NULL;
+	}
+
+	for (i = 0; i < ARRAY_LEN(keys); i++) {
+		value = ast_json_string_get(ast_json_object_get(root, keys[i]));
+		if (ast_strlen_zero(value)) {
+			continue;
+		}
+		attrs[attr_count].type = types[i];
+		attrs[attr_count].value = (char *) value;
+		attr_count++;
+	}
+
+	if (!attr_count) {
+		/*
+		 * Nothing usable in the payload. ast_msg_data_alloc() asserts on
+		 * an empty attribute list, so reject the frame here instead.
+		 */
+		ast_json_unref(root);
+		return NULL;
+	}
+
+	msg = ast_msg_data_alloc(AST_MSG_DATA_SOURCE_TYPE_IN_DIALOG, attrs, attr_count);
+	ast_json_unref(root);
+
+	return msg;
+}
+
 int ast_msg_data_queue_frame(struct ast_channel *channel, struct ast_msg_data *msg)
 {
 	struct ast_frame f;

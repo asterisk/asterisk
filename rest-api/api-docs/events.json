@@ -246,6 +246,8 @@
 				"StasisEnd",
 				"StasisStart",
 				"TextMessageReceived",
+				"ChannelMessageDeliveryStatus",
+				"ChannelMessageReceived",
 				"ChannelConnectedLine",
 				"PeerStatusChange",
 				"ChannelTransfer",
@@ -991,6 +993,97 @@
 				"endpoint": {
 					"required": false,
 					"type": "Endpoint"
+				}
+			}
+		},
+		"ChannelMessageDeliveryStatus": {
+			"id": "ChannelMessageDeliveryStatus",
+			"description": "Final delivery status for an outbound in-dialog MESSAGE request.",
+			"properties": {
+				"channel": {
+					"required": true,
+					"type": "Channel",
+					"description": "The channel on which in-dialog delivery was attempted."
+				},
+				"request_id": {
+					"required": true,
+					"type": "string",
+					"description": "Correlation identifier for the outbound MESSAGE request."
+				},
+				"status": {
+					"required": true,
+					"type": "string",
+					"description": "Final delivery result for the request. \"unsupported\" means the channel cannot send in-dialog MESSAGE and the request was not sent.",
+					"allowableValues": {
+						"valueType": "LIST",
+						"values": [
+							"delivered",
+							"failed",
+							"transport_error",
+							"unsupported"
+						]
+					}
+				},
+				"to": {
+					"required": false,
+					"type": "string",
+					"description": "Resolved destination URI used for the outbound MESSAGE."
+				},
+				"from": {
+					"required": false,
+					"type": "string",
+					"description": "Source URI used for the outbound MESSAGE."
+				},
+				"body": {
+					"required": false,
+					"type": "string",
+					"description": "Body that was sent with the outbound MESSAGE."
+				},
+				"content_type": {
+					"required": false,
+					"type": "string",
+					"description": "Content type used for the outbound MESSAGE."
+				},
+				"sip_status_code": {
+					"required": false,
+					"type": "int",
+					"description": "Final SIP response code, when available."
+				},
+				"reason": {
+					"required": false,
+					"type": "string",
+					"description": "Optional failure reason text."
+				}
+			}
+		},
+		"ChannelMessageReceived": {
+			"id": "ChannelMessageReceived",
+			"description": "Text was read from a channel. One event is raised per text frame. No event is raised for a text frame without data or for a body that is not valid UTF-8. A plain text frame, such as one from a Local channel or from real-time text, carries only the body. For real-time text the body can be a fragment.",
+			"properties": {
+				"channel": {
+					"required": true,
+					"type": "Channel",
+					"description": "The channel that read the message."
+				},
+				"body": {
+					"required": true,
+					"type": "string",
+					"description": "Body of the received message."
+				},
+				"content_type": {
+					"required": false,
+					"type": "string",
+					"description": "Content type of the received message body, if the channel kept it."
+				},
+				"from": {
+					"required": false,
+					"type": "string",
+					"description": "Sender of the message, if the channel driver provided it."
+				},
+				"to": {
+					"required": false,
+					"type": "string",
+					"description": "Recipient of the message, if the channel driver provided it."
 				}
 			}
 		},

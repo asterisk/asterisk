@@ -529,6 +529,9 @@ char *ast_frame_subclass2str(struct ast_frame *f, char *subclass, size_t slen, c
 		case AST_CONTROL_TRANSFER:
 			ast_copy_string(subclass, "Transfer", slen);
 			break;
+		case AST_CONTROL_MESSAGE:
+			ast_copy_string(subclass, "Message", slen);
+			break;
 		case AST_CONTROL_CONNECTED_LINE:
 			ast_copy_string(subclass, "Connected line update", slen);
 			break;

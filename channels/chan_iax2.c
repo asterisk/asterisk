@@ -1501,6 +1501,8 @@ static int iax2_is_control_frame_allowed(int subtype)
 		/* Across an IAX link the source is still the same. */
 	case AST_CONTROL_TRANSFER:
 		/* A success/fail status report from calling ast_transfer() on this machine. */
+	case AST_CONTROL_MESSAGE:
+		/* In-dialog message signaling is only meaningful on this machine. */
 	case AST_CONTROL_CC:
 		/* The payload contains pointers that are valid for the sending machine only. */
 	case AST_CONTROL_SRCCHANGE:

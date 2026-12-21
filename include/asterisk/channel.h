@@ -1351,6 +1351,9 @@ int ast_queue_frame(struct ast_channel *chan, struct ast_frame *f);
  *        freeing the memory associated with the frame(s) being passed if
  *        necessary.
  *
+ * \note TEXT and TEXT_DATA frames queued here are assumed to have been
+ *       read already. They do not raise ChannelMessageReceived when read.
+ *
  * \retval 0 success
  * \retval non-zero failure
  */
