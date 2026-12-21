@@ -51,6 +51,7 @@ struct pjmedia_sdp_media;
 struct pjmedia_sdp_session;
 struct ast_dsp;
 struct ast_udptl;
+struct ast_rtp_instance_options;
 
 /*! \brief T.38 states for a session */
 enum ast_sip_session_t38state {
@@ -401,6 +402,33 @@ struct ast_sip_session_supplement {
 	int (*session_create)(struct ast_sip_endpoint *endpoint,
 		struct ast_sip_contact *contact, const char *location,
 		const char *request_user, struct ast_stream_topology *req_topology);
+	/*!
+	 * \brief Called before an RTP instance is created for a media stream
+	 *
+	 * The supplement may change the options the instance is created with,
+	 * e.g. set a socket callback (struct ast_rtp_instance_options) so that
+	 * the instance's sockets come from the module. The options are filled
+	 * in from the endpoint's configuration before; supplements are called
+	 * in priority order, each seeing the changes of the ones before.
+	 *
+	 * This method is always called from a SIP servant thread.
+	 *
+	 * \since 20.23.0
+	 * \since 22.13.0
+	 * \since 23.7.0
+	 * \since 24.1.0
+	 *
+	 * \param session The session
+	 * \param session_media The media stream the instance is for
+	 * \param options The options to create the instance with
+	 *
+	 * \retval 0 Create the instance
+	 * \retval non-zero Do not: the stream fails as if the instance could
+	 *         not be created
+	 */
+	int (*rtp_instance_options)(struct ast_sip_session *session,
+		struct ast_sip_session_media *session_media,
+		struct ast_rtp_instance_options *options);
 };
 
 enum ast_sip_session_sdp_stream_defer {

@@ -334,6 +334,11 @@ static int create_rtp(struct ast_sip_session *session, struct ast_sip_session_me
 	struct ast_rtp_engine_ice *ice;
 	struct ast_sockaddr temp_media_address;
 	struct ast_sockaddr *media_address =  &address_rtp;
+	struct ast_rtp_instance_options options = {
+		.port_start = session->endpoint->media.rtp.port_start,
+		.port_end = session->endpoint->media.rtp.port_end,
+	};
+	struct ast_sip_session_supplement *supplement;
 
 	if (session->endpoint->media.bind_rtp_to_media_address && !ast_strlen_zero(session->endpoint->media.address)) {
 		if (ast_sockaddr_parse(&temp_media_address, session->endpoint->media.address, 0)) {
@@ -373,25 +378,32 @@ static int create_rtp(struct ast_sip_session *session, struct ast_sip_session_me
 		}
 	}
 
-	if (session->endpoint->media.rtp.port_start && session->endpoint->media.rtp.port_end) {
-		struct ast_rtp_instance_options options = {
-			.port_start = session->endpoint->media.rtp.port_start,
-			.port_end = session->endpoint->media.rtp.port_end,
-		};
-		if (!(session_media->rtp = ast_rtp_instance_new_with_options(
-				session->endpoint->media.rtp.engine, sched, media_address, NULL,
-				&options))) {
+	if (!options.port_start || !options.port_end) {
+		/* Both or neither: the global range */
+		options.port_start = options.port_end = 0;
+	}
+
+	/* Let supplements change the options, e.g. supply the sockets */
+	AST_LIST_TRAVERSE(&session->supplements, supplement, next) {
+		if (supplement->rtp_instance_options
+			&& supplement->rtp_instance_options(session, session_media, &options)) {
+			ast_log(LOG_ERROR, "Endpoint %s: a supplement refused to create an RTP instance\n",
+				ast_sorcery_object_get_id(session->endpoint));
+			return -1;
+		}
+	}
+
+	if (!(session_media->rtp = ast_rtp_instance_new_with_options(
+			session->endpoint->media.rtp.engine, sched, media_address, NULL,
+			&options))) {
+		if (options.port_start && options.port_end) {
 			ast_log(LOG_ERROR, "Unable to create RTP instance using RTP engine '%s' with port range %u-%u\n",
-				session->endpoint->media.rtp.engine,
-				session->endpoint->media.rtp.port_start,
-				session->endpoint->media.rtp.port_end);
-			return -1;
+				session->endpoint->media.rtp.engine, options.port_start, options.port_end);
+		} else {
+			ast_log(LOG_ERROR, "Unable to create RTP instance using RTP engine '%s'\n",
+				session->endpoint->media.rtp.engine);
 		}
-	} else {
-		if (!(session_media->rtp = ast_rtp_instance_new(session->endpoint->media.rtp.engine, sched, media_address, NULL))) {
-			ast_log(LOG_ERROR, "Unable to create RTP instance using RTP engine '%s'\n", session->endpoint->media.rtp.engine);
-			return -1;
-		}
+		return -1;
 	}
 
 	ast_rtp_instance_set_prop(session_media->rtp, AST_RTP_PROPERTY_NAT, session->endpoint->media.rtp.symmetric);

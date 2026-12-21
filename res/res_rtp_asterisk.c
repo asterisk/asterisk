@@ -4204,11 +4204,41 @@ static int ice_create(struct ast_rtp_instance *instance, struct ast_sockaddr *ad
 }
 #endif
 
+/*!
+ * \brief A socket from the instance's socket callback, made non-blocking
+ *
+ * \param bind_addr The address the engine would bind
+ * \param[out] local On success, the socket's local address
+ *
+ * \retval -1 failure, with errno set
+ */
+static int socket_from_cb(ast_rtp_instance_socket_cb cb, void *cb_data,
+	enum ast_rtp_instance_socket_type type, const struct ast_sockaddr *bind_addr,
+	struct ast_sockaddr *local)
+{
+	int sock, err;
+
+	sock = cb(type, bind_addr, cb_data);
+	if (sock < 0) {
+		return -1;
+	}
+	if (ast_fd_set_flags(sock, O_NONBLOCK) || ast_getsockname(sock, local)) {
+		err = errno;
+		close(sock);
+		errno = err;
+		return -1;
+	}
+	return sock;
+}
+
 /* Allocate an RTP transport with timer state safe for cleanup on failure. */
 static int rtp_allocate_transport(struct ast_rtp_instance *instance, struct ast_rtp *rtp)
 {
-	int x, startplace, i, maxloops;
+	int x, startplace, i, maxloops, bound;
 	unsigned int port_start, port_end;
+	ast_rtp_instance_socket_cb socket_cb;
+	void *socket_data;
+	struct ast_sockaddr local;
 
 #if defined(HAVE_OPENSSL) && (OPENSSL_VERSION_NUMBER >= 0x10001000L) && !defined(OPENSSL_NO_SRTP)
 	rtp->rekeyid = -1;
@@ -4228,8 +4258,10 @@ static int rtp_allocate_transport(struct ast_rtp_instance *instance, struct ast_
 		port_end = rtpend;
 	}
 
-	/* Create a new socket for us to listen on and use */
-	if ((rtp->s = create_new_socket("RTP", &rtp->bind_address)) < 0) {
+	/* Create a new socket for us to listen on and use, unless the
+	 * instance's socket callback creates it for each port below */
+	socket_cb = ast_rtp_instance_get_socket_cb(instance, &socket_data);
+	if (!socket_cb && (rtp->s = create_new_socket("RTP", &rtp->bind_address)) < 0) {
 		ast_log(LOG_WARNING, "Failed to create a new socket for RTP instance '%p'\n", instance);
 		return -1;
 	}
@@ -4245,9 +4277,19 @@ static int rtp_allocate_transport(struct ast_rtp_instance *instance, struct ast_
 	for (i = 0; i <= maxloops; i++) {
 		ast_sockaddr_set_port(&rtp->bind_address, x);
 		/* Try to bind, this will tell us whether the port is available or not */
-		if (!ast_bind(rtp->s, &rtp->bind_address)) {
+		if (socket_cb) {
+			/* The callback's socket may be bound elsewhere: use its address */
+			rtp->s = socket_from_cb(socket_cb, socket_data,
+				AST_RTP_INSTANCE_SOCKET_RTP, &rtp->bind_address, &local);
+			bound = rtp->s >= 0;
+		} else {
+			bound = !ast_bind(rtp->s, &rtp->bind_address);
+			ast_sockaddr_copy(&local, &rtp->bind_address);
+		}
+		if (bound) {
+			x = ast_sockaddr_port(&local);
 			ast_debug_rtp(1, "(%p) RTP allocated port %d\n", instance, x);
-			ast_rtp_instance_set_local_address(instance, &rtp->bind_address);
+			ast_rtp_instance_set_local_address(instance, &local);
 			ast_test_suite_event_notify("RTP_PORT_ALLOCATED", "Port: %d", x);
 			break;
 		}
@@ -4260,10 +4302,17 @@ static int rtp_allocate_transport(struct ast_rtp_instance *instance, struct ast_
 		/* See if we ran out of ports or if the bind actually failed because of something other than the address being in use */
 		if (x == startplace || (errno != EADDRINUSE && errno != EACCES)) {
 			ast_log(LOG_ERROR, "Oh dear... we couldn't allocate a port for RTP instance '%p'\n", instance);
-			close(rtp->s);
+			if (rtp->s > -1) {
+				close(rtp->s);
+			}
 			rtp->s = -1;
 			return -1;
 		}
+	}
+	if (rtp->s < 0) {
+		/* The callback's ports ran out without wrapping to startplace */
+		ast_log(LOG_ERROR, "Oh dear... we couldn't allocate a port for RTP instance '%p'\n", instance);
+		return -1;
 	}
 
 #ifdef HAVE_PJPROJECT
@@ -4273,8 +4322,10 @@ static int rtp_allocate_transport(struct ast_rtp_instance *instance, struct ast_
 	generate_random_string(rtp->local_ufrag, sizeof(rtp->local_ufrag));
 	generate_random_string(rtp->local_passwd, sizeof(rtp->local_passwd));
 
-	/* Create an ICE session for ICE negotiation */
-	if (icesupport) {
+	/* Create an ICE session for ICE negotiation. Not with the socket
+	 * callback: ICE's host candidates and TURN would come from Asterisk's
+	 * own interfaces and sockets, not the callback's. */
+	if (icesupport && !socket_cb) {
 		rtp->ice_num_components = 2;
 		ast_debug_ice(2, "(%p) ICE creating session %s (%d)\n", instance,
 			ast_sockaddr_stringify(&rtp->bind_address), x);
@@ -9157,6 +9208,8 @@ static void ast_rtp_prop_set(struct ast_rtp_instance *instance, enum ast_rtp_pro
 	if (property == AST_RTP_PROPERTY_RTCP) {
 		if (value) {
 			struct ast_sockaddr local_addr;
+			ast_rtp_instance_socket_cb socket_cb;
+			void *socket_data;
 
 			if (rtp->rtcp && rtp->rtcp->type == value) {
 				ast_debug_rtcp(1, "(%p) RTCP ignoring duplicate property\n", instance);
@@ -9184,6 +9237,28 @@ static void ast_rtp_prop_set(struct ast_rtp_instance *instance, enum ast_rtp_pro
 					ast_sockaddr_port(&rtp->rtcp->us) + 1);
 			}
 
+			/* With the socket callback, the socket comes first: it may be
+			 * bound elsewhere, and its address is RTCP's */
+			socket_cb = NULL;
+			if (value == AST_RTP_INSTANCE_RTCP_STANDARD) {
+				socket_cb = ast_rtp_instance_get_socket_cb(instance, &socket_data);
+			}
+			if (socket_cb) {
+				struct ast_sockaddr requested;
+
+				ast_sockaddr_copy(&requested, &rtp->rtcp->us);
+				rtp->rtcp->s = socket_from_cb(socket_cb, socket_data,
+					AST_RTP_INSTANCE_SOCKET_RTCP, &requested, &rtp->rtcp->us);
+				if (rtp->rtcp->s < 0) {
+					ast_debug_rtcp(1, "(%p) RTCP socket callback failed: %s\n",
+						instance, strerror(errno));
+					ast_free(rtp->rtcp->local_addr_str);
+					ast_free(rtp->rtcp);
+					rtp->rtcp = NULL;
+					return;
+				}
+			}
+
 			ast_sockaddr_copy(&local_addr, &rtp->rtcp->us);
 			if (!ast_find_ourip(&local_addr, &rtp->rtcp->us, 0)) {
 				ast_sockaddr_set_port(&local_addr, ast_sockaddr_port(&rtp->rtcp->us));
@@ -9195,6 +9270,9 @@ static void ast_rtp_prop_set(struct ast_rtp_instance *instance, enum ast_rtp_pro
 			ast_free(rtp->rtcp->local_addr_str);
 			rtp->rtcp->local_addr_str = ast_strdup(ast_sockaddr_stringify(&local_addr));
 			if (!rtp->rtcp->local_addr_str) {
+				if (socket_cb) {
+					close(rtp->rtcp->s);
+				}
 				ast_free(rtp->rtcp);
 				rtp->rtcp = NULL;
 				return;
@@ -9204,23 +9282,26 @@ static void ast_rtp_prop_set(struct ast_rtp_instance *instance, enum ast_rtp_pro
 				/* We're either setting up RTCP from scratch or
 				 * switching from MUX. Either way, we won't have
 				 * a socket set up, and we need to set it up
+				 * (unless the socket callback did above)
 				 */
-				if ((rtp->rtcp->s = create_new_socket("RTCP", &rtp->rtcp->us)) < 0) {
-					ast_debug_rtcp(1, "(%p) RTCP failed to create a new socket\n", instance);
-					ast_free(rtp->rtcp->local_addr_str);
-					ast_free(rtp->rtcp);
-					rtp->rtcp = NULL;
-					return;
-				}
+				if (!socket_cb) {
+					if ((rtp->rtcp->s = create_new_socket("RTCP", &rtp->rtcp->us)) < 0) {
+						ast_debug_rtcp(1, "(%p) RTCP failed to create a new socket\n", instance);
+						ast_free(rtp->rtcp->local_addr_str);
+						ast_free(rtp->rtcp);
+						rtp->rtcp = NULL;
+						return;
+					}
 
-				/* Try to actually bind to the IP address and port we are going to use for RTCP, if this fails we have to bail out */
-				if (ast_bind(rtp->rtcp->s, &rtp->rtcp->us)) {
-					ast_debug_rtcp(1, "(%p) RTCP failed to setup RTP instance\n", instance);
-					close(rtp->rtcp->s);
-					ast_free(rtp->rtcp->local_addr_str);
-					ast_free(rtp->rtcp);
-					rtp->rtcp = NULL;
-					return;
+					/* Try to actually bind to the IP address and port we are going to use for RTCP, if this fails we have to bail out */
+					if (ast_bind(rtp->rtcp->s, &rtp->rtcp->us)) {
+						ast_debug_rtcp(1, "(%p) RTCP failed to setup RTP instance\n", instance);
+						close(rtp->rtcp->s);
+						ast_free(rtp->rtcp->local_addr_str);
+						ast_free(rtp->rtcp);
+						rtp->rtcp = NULL;
+						return;
+					}
 				}
 #ifdef HAVE_PJPROJECT
 				if (rtp->ice) {
@@ -9347,9 +9428,12 @@ static void ast_rtp_remote_address_set(struct ast_rtp_instance *instance, struct
 	struct ast_rtp *rtp = ast_rtp_instance_get_data(instance);
 	struct ast_sockaddr local;
 	int index;
+	/* The socket callback's sockets have their own addresses, which routing
+	 * here (perhaps another network namespace) does not tell */
+	int own_addresses = ast_rtp_instance_get_socket_cb(instance, NULL) != NULL;
 
 	ast_rtp_instance_get_local_address(instance, &local);
-	if (!ast_sockaddr_isnull(addr)) {
+	if (!ast_sockaddr_isnull(addr) && !own_addresses) {
 		/* Update the local RTP address with what is being used */
 		if (ast_ouraddrfor(addr, &local)) {
 			/* Failed to update our address so reuse old local address */
@@ -9369,10 +9453,12 @@ static void ast_rtp_remote_address_set(struct ast_rtp_instance *instance, struct
 			/* Update the local RTCP address with what is being used */
 			ast_sockaddr_set_port(&local, ast_sockaddr_port(&local) + 1);
 		}
-		ast_sockaddr_copy(&rtp->rtcp->us, &local);
+		if (!own_addresses) {
+			ast_sockaddr_copy(&rtp->rtcp->us, &local);
 
-		ast_free(rtp->rtcp->local_addr_str);
-		rtp->rtcp->local_addr_str = ast_strdup(ast_sockaddr_stringify(&local));
+			ast_free(rtp->rtcp->local_addr_str);
+			rtp->rtcp->local_addr_str = ast_strdup(ast_sockaddr_stringify(&local));
+		}
 	}
 
 	/* Update any bundled RTP instances */

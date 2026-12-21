@@ -981,11 +981,68 @@ struct ast_rtp_instance *ast_rtp_instance_new(const char *engine_name,
                 void *data);
 
 /*!
+ * \brief The socket of an RTP instance that a socket callback is asked for
+ *
+ * \since 20.23.0
+ * \since 22.13.0
+ * \since 23.7.0
+ * \since 24.1.0
+ */
+enum ast_rtp_instance_socket_type {
+	/*! The RTP socket */
+	AST_RTP_INSTANCE_SOCKET_RTP = 0,
+	/*! The RTCP socket (standard RTCP, not multiplexed) */
+	AST_RTP_INSTANCE_SOCKET_RTCP,
+};
+
+/*!
+ * \brief Callback that creates an RTP instance's socket instead of the engine
+ *
+ * \param type Which socket: RTP or RTCP
+ * \param bind_addr The address and port the engine would bind the socket to
+ * \param data The socket_data of the instance's options
+ *
+ * The socket returned must be a UDP socket, already bound. It need not be
+ * bound to \p bind_addr: the engine takes the socket's local address from
+ * getsockname(). This lets a module supply sockets the engine cannot create
+ * itself, e.g. ones opened in another network namespace and passed in.
+ *
+ * The engine owns the socket once it is returned and closes it. It makes
+ * the socket non-blocking; it does not set the options it sets on sockets
+ * it creates itself, but QoS (TOS, CoS) is still applied later.
+ *
+ * The callback is called with the RTP instance locked, from any thread,
+ * also after the instance was created (RTCP, unbundling): it must not
+ * block for long. The module providing it must stay loaded as long as an
+ * instance using it exists, e.g. by a module reference that socket_data
+ * holds and drops in its destructor.
+ *
+ * With a socket callback, the engine creates no ICE session: ICE's host
+ * candidates and TURN would not come from the callback's sockets.
+ *
+ * \note Only the "asterisk" RTP engine (res_rtp_asterisk) uses it; other
+ *       engines ignore it.
+ *
+ * \retval >=0 The socket
+ * \retval -1 Failure, with errno set. For the RTP socket, EADDRINUSE and
+ *         EACCES make the engine try the next port of its range.
+ *
+ * \since 20.23.0
+ * \since 22.13.0
+ * \since 23.7.0
+ * \since 24.1.0
+ */
+typedef int (*ast_rtp_instance_socket_cb)(enum ast_rtp_instance_socket_type type,
+	const struct ast_sockaddr *bind_addr, void *data);
+
+/*!
  * \brief Options for creating a new RTP instance
  *
  * This structure allows passing additional options when creating an
  * RTP instance via \ref ast_rtp_instance_new_with_options. New fields
  * can be added in the future without changing the function signature.
+ * Initialize it with { 0, } (or designated initializers), so that fields
+ * added later keep their defaults.
  *
  * \since 20.20.0
  * \since 22.10.0
@@ -996,6 +1053,24 @@ struct ast_rtp_instance_options {
 	unsigned int port_start;
 	/*! Ending port number for this instance (0 to use global) */
 	unsigned int port_end;
+	/*!
+	 * \brief Creates the instance's sockets instead of the engine (NULL: the engine does)
+	 * \since 20.23.0
+	 * \since 22.13.0
+	 * \since 23.7.0
+	 * \since 24.1.0
+	 */
+	ast_rtp_instance_socket_cb socket_cb;
+	/*!
+	 * \brief Passed to socket_cb. NULL or an ao2 object: the instance holds
+	 * a reference to it until it is destroyed, as the RTCP socket may be
+	 * created after the instance.
+	 * \since 20.23.0
+	 * \since 22.13.0
+	 * \since 23.7.0
+	 * \since 24.1.0
+	 */
+	void *socket_data;
 };
 
 /*!
@@ -2779,6 +2854,25 @@ unsigned int ast_rtp_instance_get_port_start(struct ast_rtp_instance *instance);
  * \since 23.4.0
  */
 unsigned int ast_rtp_instance_get_port_end(struct ast_rtp_instance *instance);
+
+/*!
+ * \brief Get the socket callback of an RTP instance
+ *
+ * \param instance The RTP instance
+ * \param[out] data Set to the callback's socket_data (NULL: not wanted)
+ *
+ * \return The socket callback given in the instance's options, or NULL if
+ *         the engine creates the sockets itself
+ *
+ * \note For RTP engines.
+ *
+ * \since 20.23.0
+ * \since 22.13.0
+ * \since 23.7.0
+ * \since 24.1.0
+ */
+ast_rtp_instance_socket_cb ast_rtp_instance_get_socket_cb(struct ast_rtp_instance *instance,
+	void **data);
 
 /*!
  * \brief Get the RTP engine in use on an RTP instance

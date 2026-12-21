@@ -236,6 +236,10 @@ struct ast_rtp_instance {
 	unsigned int rtp_port_start;
 	/*! Per-instance RTP port range end (0 means use global) */
 	unsigned int rtp_port_end;
+	/*! Creates the instance's sockets instead of the engine (NULL: the engine does) */
+	ast_rtp_instance_socket_cb socket_cb;
+	/*! Passed to socket_cb; an ao2 object we hold a reference to, or NULL */
+	void *socket_data;
 };
 
 /*!
@@ -455,6 +459,8 @@ static void instance_destructor(void *obj)
 
 	ast_rtp_codecs_payloads_destroy(&instance->codecs);
 
+	ao2_cleanup(instance->socket_data);
+
 	AST_VECTOR_FREE(&instance->extmap_enabled);
 	AST_VECTOR_FREE(&instance->extmap_negotiated);
 	AST_VECTOR_FREE(&instance->extmap_unique_ids);
@@ -555,6 +561,12 @@ struct ast_rtp_instance *ast_rtp_instance_new_with_options(const char *engine_na
 	/* Set the per-instance port range before the engine allocates the transport */
 	instance->rtp_port_start = port_start;
 	instance->rtp_port_end = port_end;
+
+	/* And the socket callback, which the engine may also use later (RTCP) */
+	if (options && options->socket_cb) {
+		instance->socket_cb = options->socket_cb;
+		instance->socket_data = ao2_bump(options->socket_data);
+	}
 
 	if (ast_rtp_codecs_payloads_initialize(&instance->codecs)) {
 		ao2_ref(instance, -1);
@@ -2978,6 +2990,15 @@ unsigned int ast_rtp_instance_get_port_start(struct ast_rtp_instance *instance)
 unsigned int ast_rtp_instance_get_port_end(struct ast_rtp_instance *instance)
 {
 	return instance->rtp_port_end;
+}
+
+ast_rtp_instance_socket_cb ast_rtp_instance_get_socket_cb(struct ast_rtp_instance *instance,
+	void **data)
+{
+	if (data) {
+		*data = instance->socket_data;
+	}
+	return instance->socket_cb;
 }
 
 struct ast_rtp_engine *ast_rtp_instance_get_engine(struct ast_rtp_instance *instance)
