@@ -164,6 +164,23 @@ static void whisper_framehook_timer_start(struct ast_channel *chan,
 	}
 }
 
+static void whisper_framehook_timer_reregister(struct ast_channel *chan,
+	struct whisper_framehook_data *hook_data)
+{
+	int slot = ast_channel_fd_add(chan, hook_data->timer_fd);
+
+	if (slot < 0) {
+		whisper_framehook_timer_stop(chan, hook_data);
+		ast_log(LOG_WARNING, "Unable to re-register whisper timer on %s\n",
+			ast_channel_name(chan));
+		return;
+	}
+
+	ast_debug(3, "Whisper timer on %s moved from fd position %d to %d\n",
+		ast_channel_name(chan), hook_data->timer_fd_slot, slot);
+	hook_data->timer_fd_slot = slot;
+}
+
 static void whisper_framehook_stop(struct ast_channel *chan,
 	struct whisper_framehook_data *hook_data)
 {
@@ -234,9 +251,22 @@ static struct ast_frame *whisper_framehook_event_cb(struct ast_channel *chan,
 
 	switch (event) {
 	case AST_FRAMEHOOK_EVENT_READ:
+		if (!hook_data->timer) {
+			return frame;
+		}
+		/*
+		 * Channel drivers such as chan_pjsip set their media descriptors at
+		 * fixed extended positions when the SDP is applied, which overwrites
+		 * the timer's position if the whisper was attached before media was
+		 * set up. The timer is then no longer polled, and a read on that
+		 * position is not a timer event, so register the timer again.
+		 */
+		if (ast_channel_fd(chan, hook_data->timer_fd_slot) != hook_data->timer_fd) {
+			whisper_framehook_timer_reregister(chan, hook_data);
+			return frame;
+		}
 		/* We only care about timer driven READ events */
 		if (ast_channel_fdno(chan) != hook_data->timer_fd_slot
-			|| !hook_data->timer
 			|| ast_timer_ack(hook_data->timer, 1) < 0) {
 			return frame;
 		}
