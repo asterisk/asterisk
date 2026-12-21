@@ -3542,6 +3542,7 @@ static struct ast_frame *__ast_read(struct ast_channel *chan, int dropaudio, int
 {
 	struct ast_frame *f = NULL;	/* the return value */
 	int prestate;
+	int dtmf_end_requeue;
 	int cause = 0;
 	struct ast_stream *stream = NULL, *default_stream = NULL;
 
@@ -3883,7 +3884,15 @@ static struct ast_frame *__ast_read(struct ast_channel *chan, int dropaudio, int
 			}
 			break;
 		case AST_FRAME_DTMF_END:
-			send_dtmf_end_event(chan, DTMF_RECEIVED, f->subclass.integer, f->len);
+			/* A requeued END is read again and passes through here a second time,
+			 * so only report the digit when it is not being requeued. */
+			dtmf_end_requeue = ast_test_flag(ast_channel_flags(chan), AST_FLAG_DEFER_DTMF | AST_FLAG_EMULATE_DTMF) ||
+				(!ast_test_flag(ast_channel_flags(chan), AST_FLAG_IN_DTMF | AST_FLAG_END_DTMF_ONLY) &&
+				 !ast_tvzero(*ast_channel_dtmf_tv(chan)) &&
+				 ast_tvdiff_ms(ast_tvnow(), *ast_channel_dtmf_tv(chan)) < AST_MIN_DTMF_GAP);
+			if (!dtmf_end_requeue) {
+				send_dtmf_end_event(chan, DTMF_RECEIVED, f->subclass.integer, f->len);
+			}
 			ast_log(LOG_DTMF, "DTMF end '%c' received on %s, duration %ld ms\n", f->subclass.integer, ast_channel_name(chan), f->len);
 			/* Queue it up if DTMF is deferred, or if DTMF emulation is forced. */
 			if (ast_test_flag(ast_channel_flags(chan), AST_FLAG_DEFER_DTMF) || ast_test_flag(ast_channel_flags(chan), AST_FLAG_EMULATE_DTMF)) {
@@ -3891,8 +3900,7 @@ static struct ast_frame *__ast_read(struct ast_channel *chan, int dropaudio, int
 				ast_frfree(f);
 				f = &ast_null_frame;
 			} else if (!ast_test_flag(ast_channel_flags(chan), AST_FLAG_IN_DTMF | AST_FLAG_END_DTMF_ONLY)) {
-				if (!ast_tvzero(*ast_channel_dtmf_tv(chan)) &&
-				    ast_tvdiff_ms(ast_tvnow(), *ast_channel_dtmf_tv(chan)) < AST_MIN_DTMF_GAP) {
+				if (dtmf_end_requeue) {
 					/* If it hasn't been long enough, defer this digit */
 					queue_dtmf_readq(chan, f);
 					ast_frfree(f);
