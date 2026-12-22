@@ -1738,7 +1738,7 @@ static int __ast_play_and_record(struct ast_channel *chan, const char *playfile,
 	struct ast_filestream *others[AST_MAX_FORMATS];
 	const char *sfmt[AST_MAX_FORMATS];
 	char *stringp = NULL;
-	time_t start, end;
+	struct timeval start;
 	struct ast_dsp *sildet = NULL;   /* silence detector dsp */
 	int totalsilence = 0;
 	int dspsilence = 0;
@@ -1824,7 +1824,7 @@ static int __ast_play_and_record(struct ast_channel *chan, const char *playfile,
 		sfmt[fmtcnt++] = fmt;
 	}
 
-	end = start = time(NULL);  /* pre-initialize end to be same as start in case we never get into loop */
+	start = ast_tvnow();
 	for (x = 0; x < fmtcnt; x++) {
 		others[x] = ast_writefile(prepend ? prependfile : recordfile, sfmt[x], comment, ioflags, 0, AST_FILE_MODE);
 		ast_trace(-1, "x=%d, open writing:  %s format: %s, %p\n", x, prepend ? prependfile : recordfile, sfmt[x], others[x]);
@@ -1869,8 +1869,8 @@ static int __ast_play_and_record(struct ast_channel *chan, const char *playfile,
 		struct ast_frame *f;
 		int paused = 0;
 		int muted = 0;
-		time_t pause_start = 0;
-		int paused_secs = 0;
+		struct timeval pause_start = { 0, };
+		int64_t paused_ms = 0;
 		int pausedsilence = 0;
 
 		for (;;) {
@@ -1988,9 +1988,9 @@ static int __ast_play_and_record(struct ast_channel *chan, const char *playfile,
 					ast_verb(3, "Message %spaused by control\n",
 						paused ? "" : "un");
 					if (paused) {
-						pause_start = time(NULL);
+						pause_start = ast_tvnow();
 					} else {
-						paused_secs += time(NULL) - pause_start;
+						paused_ms += ast_tvdiff_ms(ast_tvnow(), pause_start);
 					}
 				} else if (f->subclass.integer == AST_CONTROL_RECORD_MUTE) {
 					muted = !muted;
@@ -2011,8 +2011,7 @@ static int __ast_play_and_record(struct ast_channel *chan, const char *playfile,
 				}
 			}
 			if (maxtime && !paused) {
-				end = time(NULL);
-				if (maxtime < (end - start - paused_secs)) {
+				if (ast_tvdiff_ms(ast_tvnow(), start) - paused_ms >= (int64_t) maxtime * 1000) {
 					ast_verb(3, "Took too long, cutting it short...\n");
 					res = 't';
 					outmsg = 2;
