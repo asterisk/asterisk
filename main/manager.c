@@ -4319,12 +4319,43 @@ static int check_blacklist(const char *cmd)
 	return 0;
 }
 
+/*!
+ * \internal
+ * \brief Create an anonymous temporary file to hold command output
+ *
+ * An in-memory file is preferred. Creating and unlinking a uniquely named file for each
+ * request leaves an unused directory entry behind in the kernel's cache every time. These
+ * accumulate, and are accounted to the memory usage of the container Asterisk runs in.
+ *
+ * \return file descriptor, to be closed by the caller
+ * \retval -1 on error, with errno set
+ */
+static int create_output_file(void)
+{
+	char template[] = "/tmp/ast-ami-XXXXXX";	/* template for temporary file */
+	int fd;
+
+#ifdef MFD_CLOEXEC
+	fd = memfd_create("ast-ami", MFD_CLOEXEC);
+	if (fd >= 0) {
+		return fd;
+	}
+	/* Not supported by the running kernel, or not permitted: use a regular file */
+#endif
+
+	fd = mkstemp(template);
+	if (fd >= 0) {
+		unlink(template);
+	}
+
+	return fd;
+}
+
 /*! \brief  Manager command "command" - execute CLI command */
 static int action_command(struct mansession *s, const struct message *m)
 {
 	const char *cmd = astman_get_header(m, "Command");
 	char *buf = NULL, *final_buf = NULL, *delim, *output;
-	char template[] = "/tmp/ast-ami-XXXXXX";	/* template for temporary file */
 	int fd, ret;
 	off_t len;
 
@@ -4338,7 +4369,7 @@ static int action_command(struct mansession *s, const struct message *m)
 		return 0;
 	}
 
-	if ((fd = mkstemp(template)) < 0) {
+	if ((fd = create_output_file()) < 0) {
 		astman_send_error_va(s, m, "Failed to create temporary file: %s", strerror(errno));
 		return 0;
 	}
@@ -4391,7 +4422,6 @@ action_command_cleanup:
 	astman_append(s, "\r\n");
 
 	close(fd);
-	unlink(template);
 
 	ast_free(buf);
 	ast_free(final_buf);
@@ -8478,7 +8508,6 @@ static int generic_http_callback(struct ast_tcptls_session_instance *ser,
 	int fd;
 	int blastaway = 0;
 	struct ast_variable *params = get_params;
-	char template[] = "/tmp/ast-http-XXXXXX";	/* template for temporary file */
 	struct ast_str *http_header = NULL, *out = NULL;
 	struct message m = { 0 };
 
@@ -8525,10 +8554,9 @@ static int generic_http_callback(struct ast_tcptls_session_instance *ser,
 	}
 
 	s.session = session;
-	fd = mkstemp(template);	/* create a temporary file for command output */
-	unlink(template);
+	fd = create_output_file();	/* create a temporary file for command output */
 	if (fd <= -1) {
-		ast_http_error(ser, 500, "Server Error", "Internal Server Error (mkstemp failed)");
+		ast_http_error(ser, 500, "Server Error", "Internal Server Error (no temporary file)");
 		goto generic_callback_out;
 	}
 	s.stream = ast_iostream_from_fd(&fd);
@@ -8684,7 +8712,6 @@ static int auth_http_callback(struct ast_tcptls_session_instance *ser,
 	struct mansession_session *session = NULL;
 	struct mansession s = { .session = NULL, .tcptls_session = ser };
 	struct ast_variable *v, *params = get_params;
-	char template[] = "/tmp/ast-http-XXXXXX";	/* template for temporary file */
 	struct ast_str *http_header = NULL, *out = NULL;
 	size_t result_size;
 	struct message m = { 0 };
@@ -8873,10 +8900,9 @@ static int auth_http_callback(struct ast_tcptls_session_instance *ser,
 
 	ast_mutex_init(&s.lock);
 	s.session = session;
-	fd = mkstemp(template);	/* create a temporary file for command output */
-	unlink(template);
+	fd = create_output_file();	/* create a temporary file for command output */
 	if (fd <= -1) {
-		ast_http_error(ser, 500, "Server Error", "Internal Server Error (mkstemp failed)");
+		ast_http_error(ser, 500, "Server Error", "Internal Server Error (no temporary file)");
 		goto auth_callback_out;
 	}
 	s.stream = ast_iostream_from_fd(&fd);
