@@ -4528,6 +4528,31 @@ static void handle_incoming_request(struct ast_sip_session *session, pjsip_rx_da
 		}
 	}
 
+	/*
+	 * An INFO no supplement answered would be retransmitted until the far
+	 * end gives up and hangs up. RFC 2976 requires 415 for unknown bodies.
+	 */
+	if (!pj_stricmp2(&req.method.name, "INFO") && session->inv_session
+		&& session->inv_session->dlg) {
+		pjsip_transaction *tsx = pjsip_rdata_get_tsx(rdata);
+
+		if (tsx && tsx->state < PJSIP_TSX_STATE_COMPLETED) {
+			pjsip_tx_data *tdata;
+
+			ast_debug(3, "%s: No handler for INFO with Content-Type '%.*s/%.*s', responding 415\n",
+				ast_sip_session_get_name(session),
+				rdata->msg_info.ctype ? (int) pj_strlen(&rdata->msg_info.ctype->media.type) : 0,
+				rdata->msg_info.ctype ? pj_strbuf(&rdata->msg_info.ctype->media.type) : "",
+				rdata->msg_info.ctype ? (int) pj_strlen(&rdata->msg_info.ctype->media.subtype) : 0,
+				rdata->msg_info.ctype ? pj_strbuf(&rdata->msg_info.ctype->media.subtype) : "");
+
+			if (pjsip_dlg_create_response(session->inv_session->dlg, rdata,
+					PJSIP_SC_UNSUPPORTED_MEDIA_TYPE, NULL, &tdata) == PJ_SUCCESS) {
+				pjsip_dlg_send_response(session->inv_session->dlg, tsx, tdata);
+			}
+		}
+	}
+
 	SCOPE_EXIT("%s\n", ast_sip_session_get_name(session));
 }
 
