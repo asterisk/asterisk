@@ -9765,6 +9765,32 @@ static void manager_set_defaults(void)
 	ami_tls_cfg.capath = ast_strdup("");
 }
 
+/*!
+ * \internal
+ * \brief Pick up a renewed AMI TLS certificate or key while manager.conf is unchanged.
+ *
+ * Runs on every reload of an unchanged manager.conf, whether or not the files
+ * changed. The new SSL context is built on a shallow temporary copy of the TLS
+ * configuration (the strings are shared and only read). If that fails
+ * (unreadable or mismatched certificate/key), the running context and
+ * ami_tls_cfg.enabled stay as they are: the listener keeps serving the current
+ * certificate over TLS and a later reload can try again.
+ */
+static void manager_reload_tls_certs(void)
+{
+	struct ast_tls_config new_cfg = ami_tls_cfg;
+	struct ast_tls_config old_cfg = { .ssl_ctx = ami_tls_cfg.ssl_ctx };
+
+	new_cfg.ssl_ctx = NULL;
+	if (!ast_ssl_setup(&new_cfg)) {
+		ast_log(LOG_WARNING, "Unable to load the AMI TLS certificate/key, keeping the current one\n");
+		return;
+	}
+
+	ami_tls_cfg.ssl_ctx = new_cfg.ssl_ctx;
+	ast_ssl_teardown(&old_cfg);
+}
+
 static int __init_manager(int reload, int by_external_config)
 {
 	struct ast_config *cfg = NULL;
@@ -9868,6 +9894,10 @@ static int __init_manager(int reload, int by_external_config)
 
 	cfg = ast_config_load2("manager.conf", "manager", config_flags);
 	if (cfg == CONFIG_STATUS_FILEUNCHANGED) {
+		/* Even if manager.conf hasn't been updated, the TLS certs/keys may have been */
+		if (ami_tls_cfg.enabled) {
+			manager_reload_tls_certs();
+		}
 		return 0;
 	} else if (!cfg || cfg == CONFIG_STATUS_FILEINVALID) {
 		ast_log(LOG_NOTICE, "Unable to open AMI configuration manager.conf, or configuration is invalid.\n");
