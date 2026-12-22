@@ -201,7 +201,7 @@ printf "Building Documentation For: "
 for subdir in ${mod_subdirs} ; do
 	printf "%s " "${subdir}"
 	subdir_path=$(make_absolute "$subdir")
-	for i in $(${FIND} "${subdir_path}" -name '*.c' -or -name '*.cc'); do
+	for i in $(${FIND} "${subdir_path}" -name '*.c' -or -name '*.cc' | LC_ALL=C sort); do
 		if [ "${with_moduleinfo}" -eq "1" ] ; then
 			MODULEINFO=$(${AWK} -f "${source_tree}/build_tools/get_moduleinfo" "${i}")
 			if [ "${MODULEINFO}" != "" ] ; then
@@ -228,7 +228,7 @@ for subdir in ${mod_subdirs} ; do
 		# Set the module name on specific elements
 		${SED} -r -e "s/<(manager|managerEvent|managerEventInstance|function|application|info)\s+([^>]+)>/<\1 \2 module=\"${mn}\">/g" "${tmp_output_file}" >> "${output_file}"
 	done
-	for i in $(${FIND} "${subdir_path}" -name '*.xml') ; do
+	for i in $(${FIND} "${subdir_path}" -name '*.xml' | LC_ALL=C sort) ; do
 		${GREP} -q "appdocsxml.dtd" "${i}" || continue
 		if [ "${validate}" -eq "1" ] ;then
 			if [ "${XMLLINT}" != ":" ] ; then
