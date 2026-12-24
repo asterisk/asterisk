@@ -124,6 +124,17 @@ documentation_language = en_US	; Set the language you want documentation
 				; calls are not accepted by a remote
 				; implementation, please report this and go
 				; back to value 96.
+;uniqueid_format = seconds	; Format of automatically generated channel
+				; unique ids. A configured systemname is
+				; still added as a prefix in every format.
+				;   seconds    - 1766323200.15 (default)
+				;                seconds.counter
+				;   ms_epoch   - 1766323200123.15
+				;                milliseconds.counter
+				;   ms_compact - 1766323200.12315
+				;                seconds.MMMcounter
+				;   ms_dotted  - 1766323200.123.15
+				;                seconds.MMM.counter
 ;hide_messaging_ami_events = no;  This option, if enabled, will
                 ; suppress all of the Message/ast_msg_queue channel's
                 ; housekeeping AMI and ARI channel events.  This can

@@ -567,6 +567,11 @@ static char *handle_show_settings(struct ast_cli_entry *e, int cmd, struct ast_c
 #endif
 	ast_cli(a->fd, "  RTP use dynamic payloads:    %u\n", ast_option_rtpusedynamic);
 
+	ast_cli(a->fd, "  Unique id format:            %s\n",
+		ast_option_uniqueid_format == AST_UNIQUEID_FORMAT_MS_EPOCH ? "ms_epoch" :
+		ast_option_uniqueid_format == AST_UNIQUEID_FORMAT_MS_COMPACT ? "ms_compact" :
+		ast_option_uniqueid_format == AST_UNIQUEID_FORMAT_MS_DOTTED ? "ms_dotted" : "seconds");
+
 	if (ast_option_rtpptdynamic == AST_RTP_PT_LAST_REASSIGN) {
 		ast_cli(a->fd, "  RTP dynamic payload types:   %u,%u-%u\n",
 		        ast_option_rtpptdynamic,
