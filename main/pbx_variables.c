@@ -986,6 +986,8 @@ static char *handle_show_chanvar(struct ast_cli_entry *e, int cmd, struct ast_cl
 }
 
 static const struct ast_channel_tech mock_channel_tech = {
+	.type = "Mock",
+	.description = "Mock channel technology for CLI function evaluation",
 };
 
 static int cli_chan = 0;

@@ -40,6 +40,8 @@
 #include "asterisk/format_cache.h"
 
 static const struct ast_channel_tech mock_channel_tech = {
+	.type = "Mock",
+	.description = "Mock channel technology for CLI application execution",
 };
 
 static int cli_chan = 0;
