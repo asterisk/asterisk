@@ -4204,8 +4204,8 @@ static void update_jbsched(struct chan_iax2_pvt *pvt)
 		when = 1;
 	}
 
-	pvt->jbid = iax2_sched_replace(pvt->jbid, sched, when, get_from_jb,
-		CALLNO_TO_PTR(pvt->callno));
+	AST_SCHED_REPLACE_VARIABLE(pvt->jbid, sched, when, get_from_jb,
+		CALLNO_TO_PTR(pvt->callno), 1);
 }
 
 static void __get_from_jb(const void *p)
@@ -4314,10 +4314,25 @@ cleanup:
 static int get_from_jb(const void *data)
 {
 #ifdef SCHED_MULTITHREADED
-	if (schedule_action(__get_from_jb, data))
-#endif
-		__get_from_jb(data);
+	static int warned = 0;
+
+	if (schedule_action(__get_from_jb, data)) {
+		/* Never run __get_from_jb() synchronously on the scheduler thread:
+		 * it acquires iaxsl[callno], which deadlocks against update_jbsched()
+		 * or iax2_destroy_helper() calling ast_sched_del_nonrunning() while
+		 * holding iaxsl[callno]. Reschedule and retry shortly instead. */
+		if (!warned) {
+			warned = 1;
+			ast_log(LOG_WARNING, "get_from_jb() called on scheduler thread, rescheduling to avoid deadlock\n");
+		}
+		return 1;
+	}
+	warned = 0;
 	return 0;
+#else
+	__get_from_jb(data);
+	return 0;
+#endif
 }
 
 /*!
