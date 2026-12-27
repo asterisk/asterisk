@@ -101,6 +101,38 @@ int ast_iostream_wait_for_input(struct ast_iostream *stream, int timeout)
 	return ast_wait_for_input(stream->fd, timeout);
 }
 
+size_t ast_iostream_peek_buffered(struct ast_iostream *stream, void *buffer, size_t size, size_t *available)
+{
+	size_t copied = MIN(size, stream->rbuflen);
+
+	*available = stream->rbuflen;
+	if (copied) {
+		memcpy(buffer, stream->rbufhead, copied);
+	}
+
+#if defined(DO_SSL)
+	if (stream->ssl) {
+		int pending = SSL_pending(stream->ssl);
+
+		if (pending > 0) {
+			size_t wanted = MIN(size - copied, (size_t) pending);
+
+			*available += pending;
+			/* Asking for more than is pending would read from the socket. */
+			if (wanted) {
+				int res = SSL_peek(stream->ssl, (char *) buffer + copied, wanted);
+
+				if (res > 0) {
+					copied += res;
+				}
+			}
+		}
+	}
+#endif
+
+	return copied;
+}
+
 void ast_iostream_nonblock(struct ast_iostream *stream)
 {
 	ast_fd_set_flags(stream->fd, O_NONBLOCK);

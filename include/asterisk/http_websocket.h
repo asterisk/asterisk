@@ -404,6 +404,22 @@ AST_OPTIONAL_API(int, ast_websocket_fd, (struct ast_websocket *session), { errno
 AST_OPTIONAL_API(int, ast_websocket_wait_for_input, (struct ast_websocket *session, int timeout), { errno = ENOSYS; return -1; });
 
 /*!
+ * \brief Check if a complete WebSocket frame is already buffered in the session.
+ * \since 20.23.0
+ * \since 22.13.0
+ * \since 23.7.0
+ * \since 24.1.0
+ *
+ * If this returns 1, ast_websocket_read() won't have to wait for more data.
+ *
+ * \param session Pointer to the WebSocket session
+ *
+ * \retval 1 if a complete frame is buffered
+ * \retval 0 if not
+ */
+AST_OPTIONAL_API(int, ast_websocket_has_buffered_frame, (struct ast_websocket *session), { return 0; });
+
+/*!
  * \brief Get the remote address for a WebSocket connected session.
  *
  * \return Remote address

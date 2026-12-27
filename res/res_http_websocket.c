@@ -675,6 +675,38 @@ int AST_OPTIONAL_API_NAME(ast_websocket_wait_for_input)(struct ast_websocket *se
 	return session->closing ? -1 : ast_iostream_wait_for_input(session->stream, timeout);
 }
 
+int AST_OPTIONAL_API_NAME(ast_websocket_has_buffered_frame)(struct ast_websocket *session)
+{
+	unsigned char hdr[MAX_WS_HDR_SZ];
+	size_t copied, available = 0, hdr_len = MIN_WS_HDR_SZ;
+	uint64_t payload_len;
+	SCOPED_AO2LOCK(lock, session);
+
+	if (session->closing || !session->stream) {
+		return 0;
+	}
+
+	copied = ast_iostream_peek_buffered(session->stream, hdr, sizeof(hdr), &available);
+	if (copied < hdr_len) {
+		return 0;
+	}
+
+	payload_len = hdr[1] & 0x7f;
+	hdr_len += (hdr[1] & 0x80) ? 4 : 0;
+	hdr_len += payload_len == 126 ? 2 : payload_len == 127 ? 8 : 0;
+	if (copied < hdr_len) {
+		return 0;
+	}
+
+	if (payload_len == 126) {
+		payload_len = ntohs(get_unaligned_uint16(&hdr[2]));
+	} else if (payload_len == 127) {
+		payload_len = ntohll(get_unaligned_uint64(&hdr[2]));
+	}
+
+	return available - hdr_len >= payload_len;
+}
+
 struct ast_sockaddr * AST_OPTIONAL_API_NAME(ast_websocket_remote_address)(struct ast_websocket *session)
 {
 	return &session->remote_address;
