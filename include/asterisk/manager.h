@@ -550,6 +550,19 @@ int manager_system_init(void);
  */
 int manager_channels_init(void);
 
+struct ast_channel_snapshot_update;
+
+/*!
+ * \internal
+ * \brief Check if a channel update generates any event other than Newexten.
+ *
+ * \param update The channel update
+ *
+ * \retval non-zero if it does
+ * \retval 0 if it doesn't
+ */
+int manager_channels_update_wanted(struct ast_channel_snapshot_update *update);
+
 /*!
  * \since 12
  * \brief Initialize support for AMI MWI events.

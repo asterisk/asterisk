@@ -771,6 +771,8 @@ struct stasis_subscription {
 	enum stasis_subscription_message_formatters accepted_formatters;
 	/*! The message filter currently in use */
 	enum stasis_subscription_message_filter filter;
+	/*! Optional callback that can drop a message before it's queued. Atomic access only. */
+	stasis_subscription_prefilter_cb prefilter;
 
 #ifdef AST_DEVMODE
 	/*! Statistics information */
@@ -1180,6 +1182,14 @@ void stasis_subscription_accept_formatters(struct stasis_subscription *subscript
 	return;
 }
 
+void stasis_subscription_set_prefilter(struct stasis_subscription *subscription,
+	stasis_subscription_prefilter_cb prefilter)
+{
+	ast_assert(subscription != NULL);
+
+	__atomic_store_n(&subscription->prefilter, prefilter, __ATOMIC_RELEASE);
+}
+
 void stasis_subscription_join(struct stasis_subscription *subscription)
 {
 	if (subscription) {
@@ -1392,6 +1402,7 @@ static unsigned int dispatch_message(struct stasis_subscription *sub,
 	int synchronous)
 {
 	int is_final = stasis_subscription_final_message(sub, message);
+	stasis_subscription_prefilter_cb prefilter;
 
 	/*
 	 * The 'do while' gives us an easy way to skip remaining logic once
@@ -1446,6 +1457,18 @@ static unsigned int dispatch_message(struct stasis_subscription *sub,
 		return 0;
 
 	} while (0);
+
+	/*
+	 * With forwarded topics the lock held here may not be the lock of the
+	 * subscription's own topic, so the callback is read atomically and once.
+	 */
+	prefilter = __atomic_load_n(&sub->prefilter, __ATOMIC_ACQUIRE);
+	if (!is_final && prefilter && !prefilter(message)) {
+#ifdef AST_DEVMODE
+		ast_atomic_fetchadd_int(&sub->statistics->messages_dropped, +1);
+#endif
+		return 0;
+	}
 
 #ifdef AST_DEVMODE
 	ast_atomic_fetchadd_int(&sub->statistics->messages_passed, +1);

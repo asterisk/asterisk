@@ -158,7 +158,16 @@ static int manager_debug = 0;	/*!< enable some debugging code in the manager */
 static int authtimeout;
 static int authlimit;
 static char *manager_channelvars;
-static char *manager_disabledevents;
+/*! Sorted list of the events that are globally disabled */
+static struct ast_vector_string disabledevents;
+/*! Sorted list of the only events that are enabled. Empty for all. */
+static struct ast_vector_string enabledevents;
+/*! Protects disabledevents and enabledevents */
+AST_RWLOCK_DEFINE_STATIC(eventlists_lock);
+/*! Newexten is disabled. Read by publisher threads so atomic access only. */
+static int newexten_disabled;
+/*! VarSet is disabled. Read by publisher threads so atomic access only. */
+static int varset_disabled;
 
 #define DEFAULT_REALM		"asterisk"
 static char global_realm[MAXHOSTNAMELEN];	/*!< Default realm */
@@ -7627,6 +7636,49 @@ static void append_channel_vars(struct ast_str **pbuf, struct ast_channel *chan)
 	ao2_ref(vars, -1);
 }
 
+/*! \brief Compare two names in an event list */
+static int eventlist_cmp(const void *_a, const void *_b)
+{
+	const char *a = *(const char **) _a;
+	const char *b = *(const char **) _b;
+
+	return strcmp(a, b);
+}
+
+/*! \brief Check if an event is in a sorted event list */
+static int eventlist_contains(struct ast_vector_string *list, const char *event_name)
+{
+	return AST_VECTOR_SIZE(list) && AST_VECTOR_BSEARCH(list, event_name, eventlist_cmp);
+}
+
+/*! \brief Check if an event is disabled by a pair of sorted event lists */
+static int eventlists_disable(struct ast_vector_string *disabled, struct ast_vector_string *enabled,
+	const char *event_name)
+{
+	return eventlist_contains(disabled, event_name)
+		|| (AST_VECTOR_SIZE(enabled) && !eventlist_contains(enabled, event_name));
+}
+
+/*!
+ * \internal
+ * \brief Check if an event is globally disabled.
+ *
+ * \param event_name Name of the event
+ *
+ * \retval 1 if the event is in disabledevents or it's missing from enabledevents
+ * \retval 0 if the event is enabled
+ */
+static int manager_event_disabled(const char *event_name)
+{
+	int disabled;
+
+	ast_rwlock_rdlock(&eventlists_lock);
+	disabled = eventlists_disable(&disabledevents, &enabledevents, event_name);
+	ast_rwlock_unlock(&eventlists_lock);
+
+	return disabled;
+}
+
 static int __attribute__((format(printf, 9, 0))) __manager_event_sessions_va(
 	struct ao2_container *sessions,
 	int category,
@@ -7644,12 +7696,11 @@ static int __attribute__((format(printf, 9, 0))) __manager_event_sessions_va(
 	const char *cat_str;
 	int i;
 
-	if (!ast_strlen_zero(manager_disabledevents)) {
-		if (ast_in_delimited_string(event_name, manager_disabledevents, ',')) {
-			ast_debug(3, "AMI Event '%s' is globally disabled, skipping\n", event_name);
-			/* Event is globally disabled */
-			return -1;
-		}
+	/* The shutdown event closes the sessions so it can't be disabled */
+	if (category != EVENT_FLAG_SHUTDOWN && manager_event_disabled(event_name)) {
+		ast_debug(3, "AMI Event '%s' is globally disabled, skipping\n", event_name);
+		/* Event is globally disabled */
+		return -1;
 	}
 
 	event = eventqent_alloc(event_name, category);
@@ -9225,9 +9276,23 @@ static struct ast_tcptls_session_args amis_desc = {
 	.worker_fn = session_do,	/* thread handling the session */
 };
 
+/*! \brief Append an event list to a string as a single line */
+static void append_eventlist(struct ast_str **buf, const char *title, struct ast_vector_string *list, const char *empty)
+{
+	int i;
+
+	ast_str_append(buf, 0, "  %-25.25s  %s", title, AST_VECTOR_SIZE(list) ? "" : empty);
+	for (i = 0; i < AST_VECTOR_SIZE(list); i++) {
+		ast_str_append(buf, 0, "%s%s", i ? "," : "", AST_VECTOR_GET(list, i));
+	}
+	ast_str_append(buf, 0, "\n");
+}
+
 /*! \brief CLI command manager show settings */
 static char *handle_manager_show_settings(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
 {
+	struct ast_str *eventlists;
+
 	switch (cmd) {
 	case CLI_INIT:
 		e->command = "manager show settings";
@@ -9259,7 +9324,16 @@ static char *handle_manager_show_settings(struct ast_cli_entry *e, int cmd, stru
 	ast_cli(a->fd, FORMAT, "Display connects:", AST_CLI_YESNO(displayconnects));
 	ast_cli(a->fd, FORMAT, "Timestamp events:", AST_CLI_YESNO(timestampevents));
 	ast_cli(a->fd, FORMAT3, "Channel vars:", S_OR(manager_channelvars, ""));
-	ast_cli(a->fd, FORMAT3, "Disabled events:", S_OR(manager_disabledevents, ""));
+	eventlists = ast_str_create(256);
+	if (eventlists) {
+		/* Writing to the CLI can block so don't do it with the lock held */
+		ast_rwlock_rdlock(&eventlists_lock);
+		append_eventlist(&eventlists, "Disabled events:", &disabledevents, "");
+		append_eventlist(&eventlists, "Enabled events:", &enabledevents, "(all)");
+		ast_rwlock_unlock(&eventlists_lock);
+		ast_cli(a->fd, "%s", ast_str_buffer(eventlists));
+		ast_free(eventlists);
+	}
 	ast_cli(a->fd, FORMAT, "Debug:", AST_CLI_YESNO(manager_debug));
 #undef FORMAT
 #undef FORMAT2
@@ -9520,14 +9594,72 @@ static void load_channelvars(struct ast_variable *var)
 
 /*!
  * \internal
- * \brief Load the config disabledevents variable.
+ * \brief Add the events in a config variable to an event list.
  *
- * \param var Config variable to load.
+ * The variable can be used more than once so each line adds to the list.
+ *
+ * \retval 0 on success
+ * \retval -1 on failure. The list is incomplete and must not be used.
  */
-static void load_disabledevents(struct ast_variable *var)
+static int load_eventlist(struct ast_vector_string *list, struct ast_variable *var)
 {
-	ast_free(manager_disabledevents);
-	manager_disabledevents = ast_strdup(var->value);
+	char *names = ast_strdupa(var->value);
+	char *name;
+
+	while ((name = ast_strsep(&names, ',', AST_STRSEP_STRIP))) {
+		char *copy;
+
+		if (ast_strlen_zero(name)) {
+			continue;
+		}
+
+		copy = ast_strdup(name);
+		if (!copy || AST_VECTOR_APPEND(list, copy)) {
+			ast_free(copy);
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+/*! \brief Free the contents of an event list */
+static void free_eventlist(struct ast_vector_string *list)
+{
+	AST_VECTOR_RESET(list, ast_free);
+	AST_VECTOR_FREE(list);
+}
+
+/*!
+ * \internal
+ * \brief Replace the event lists.
+ *
+ * \param new_disabled Events to disable. The list is empty on return.
+ * \param new_enabled The only events to enable. The list is empty on return.
+ */
+static void set_eventlists(struct ast_vector_string *new_disabled, struct ast_vector_string *new_enabled)
+{
+	int no_newexten;
+	int no_varset;
+
+	if (AST_VECTOR_SIZE(new_disabled)) {
+		AST_VECTOR_SORT(new_disabled, eventlist_cmp);
+	}
+	if (AST_VECTOR_SIZE(new_enabled)) {
+		AST_VECTOR_SORT(new_enabled, eventlist_cmp);
+	}
+	no_newexten = eventlists_disable(new_disabled, new_enabled, "Newexten");
+	no_varset = eventlists_disable(new_disabled, new_enabled, "VarSet");
+
+	ast_rwlock_wrlock(&eventlists_lock);
+	SWAP(disabledevents, *new_disabled);
+	SWAP(enabledevents, *new_enabled);
+	__atomic_store_n(&newexten_disabled, no_newexten, __ATOMIC_RELAXED);
+	__atomic_store_n(&varset_disabled, no_varset, __ATOMIC_RELAXED);
+	ast_rwlock_unlock(&eventlists_lock);
+
+	free_eventlist(new_disabled);
+	free_eventlist(new_enabled);
 }
 
 /*!
@@ -9555,6 +9687,8 @@ static void manager_free_user(struct ast_manager_user *user)
  */
 static void manager_shutdown(void)
 {
+	struct ast_vector_string no_events = { 0, };
+	struct ast_vector_string all_events = { 0, };
 	struct ast_manager_user *user;
 
 #ifdef TEST_FRAMEWORK
@@ -9651,9 +9785,32 @@ static void manager_shutdown(void)
 	acl_change_stasis_unsubscribe();
 
 	ast_free(manager_channelvars);
-	ast_free(manager_disabledevents);
+
+	set_eventlists(&no_events, &all_events);
 }
 
+
+/*!
+ * \internal
+ * \brief Drop messages which only generate disabled events before they're queued.
+ *
+ * This is only done for the messages published by dialplan execution as they're
+ * by far the most frequent.  Other disabled events are dropped after the queue.
+ */
+static int manager_message_wanted(struct stasis_message *message)
+{
+	if (__atomic_load_n(&newexten_disabled, __ATOMIC_RELAXED)
+		&& stasis_message_type(message) == ast_channel_snapshot_type()) {
+		return manager_channels_update_wanted(stasis_message_data(message));
+	}
+
+	if (__atomic_load_n(&varset_disabled, __ATOMIC_RELAXED)
+		&& stasis_message_type(message) == ast_channel_varset_type()) {
+		return 0;
+	}
+
+	return 1;
+}
 
 /*! \brief Initialize all \ref stasis topics and routers used by the various
  * sub-components of AMI
@@ -9677,6 +9834,7 @@ static int manager_subscriptions_init(void)
 	if (!stasis_router) {
 		return -1;
 	}
+	stasis_message_router_set_prefilter(stasis_router, manager_message_wanted);
 	stasis_message_router_set_congestion_limits(stasis_router, -1,
 		6 * AST_TASKPROCESSOR_HIGH_WATER_LEVEL);
 
@@ -9778,6 +9936,9 @@ static int __init_manager(int reload, int by_external_config)
 	char a1_hash[256];
 	struct ast_sockaddr ami_desc_local_address_tmp;
 	struct ast_sockaddr amis_desc_local_address_tmp;
+	struct ast_vector_string new_disabled = { 0, };
+	struct ast_vector_string new_enabled = { 0, };
+	int eventlists_failed = 0;
 	int tls_was_enabled = 0;
 	int acl_subscription_flag = 0;
 
@@ -9959,11 +10120,21 @@ static int __init_manager(int reload, int by_external_config)
 		} else if (!strcasecmp(var->name, "channelvars")) {
 			load_channelvars(var);
 		} else if (!strcasecmp(var->name, "disabledevents")) {
-			load_disabledevents(var);
+			eventlists_failed |= load_eventlist(&new_disabled, var);
+		} else if (!strcasecmp(var->name, "enabledevents")) {
+			eventlists_failed |= load_eventlist(&new_enabled, var);
 		} else {
 			ast_log(LOG_NOTICE, "Invalid keyword <%s> = <%s> in manager.conf [general]\n",
 				var->name, val);
 		}
+	}
+
+	if (eventlists_failed) {
+		ast_log(LOG_ERROR, "Failed to load disabledevents and enabledevents. The previous lists are kept.\n");
+		free_eventlist(&new_disabled);
+		free_eventlist(&new_enabled);
+	} else {
+		set_eventlists(&new_disabled, &new_enabled);
 	}
 
 	if (manager_enabled && !subscribed) {

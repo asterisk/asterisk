@@ -777,6 +777,28 @@ channel_snapshot_monitor channel_monitors[] = {
 	channel_new_connected_line,
 };
 
+/*!
+ * \note This has to be kept in step with channel_monitors.  Any update for which
+ * a monitor other than channel_newexten returns an event must be accepted.
+ */
+int manager_channels_update_wanted(struct ast_channel_snapshot_update *update)
+{
+	struct ast_channel_snapshot *old_snapshot = update->old_snapshot;
+	struct ast_channel_snapshot *new_snapshot = update->new_snapshot;
+
+	/* channel_state_change */
+	if (!old_snapshot || !new_snapshot
+		|| old_snapshot->state != new_snapshot->state
+		|| ast_test_flag(&old_snapshot->flags, AST_FLAG_DEAD) != ast_test_flag(&new_snapshot->flags, AST_FLAG_DEAD)) {
+		return 1;
+	}
+
+	/* channel_new_callerid, channel_new_accountcode and channel_new_connected_line */
+	return !ast_channel_snapshot_caller_id_equal(old_snapshot, new_snapshot)
+		|| strcmp(old_snapshot->base->accountcode, new_snapshot->base->accountcode)
+		|| !ast_channel_snapshot_connected_line_equal(old_snapshot, new_snapshot);
+}
+
 static void channel_snapshot_update(void *data, struct stasis_subscription *sub,
 				    struct stasis_message *message)
 {
