@@ -266,6 +266,17 @@ void stasis_message_router_set_formatters_default(struct stasis_message_router *
 	enum stasis_subscription_message_formatters formatters);
 
 /*!
+ * \brief Set a callback which can drop messages before they're queued to the router.
+ *
+ * \param router Router to set the callback on.
+ * \param prefilter Callback to use, or NULL for none.
+ *
+ * \see stasis_subscription_set_prefilter
+ */
+void stasis_message_router_set_prefilter(struct stasis_message_router *router,
+	stasis_subscription_prefilter_cb prefilter);
+
+/*!
  * \brief Indicate to a message router that we are interested in messages with one or more formatters.
  *
  * The formatters are passed on to the underlying subscription.

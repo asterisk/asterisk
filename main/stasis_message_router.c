@@ -415,6 +415,14 @@ void stasis_message_router_set_formatters_default(struct stasis_message_router *
 	}
 }
 
+void stasis_message_router_set_prefilter(struct stasis_message_router *router,
+	stasis_subscription_prefilter_cb prefilter)
+{
+	ast_assert(router != NULL);
+
+	stasis_subscription_set_prefilter(router->subscription, prefilter);
+}
+
 void stasis_message_router_accept_formatters(struct stasis_message_router *router,
 	enum stasis_subscription_message_formatters formatters)
 {

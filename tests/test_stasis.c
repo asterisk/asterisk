@@ -2370,6 +2370,82 @@ AST_TEST_DEFINE(formatter_filters)
 	return AST_TEST_PASS;
 }
 
+static struct stasis_message *prefilter_drop;
+
+static int prefilter_cb(struct stasis_message *message)
+{
+	return message != prefilter_drop;
+}
+
+AST_TEST_DEFINE(prefilter)
+{
+	RAII_VAR(struct stasis_topic *, topic, NULL, ao2_cleanup);
+	RAII_VAR(struct stasis_topic *, parent, NULL, ao2_cleanup);
+	RAII_VAR(struct stasis_forward *, forward, NULL, stasis_forward_cancel);
+	RAII_VAR(struct stasis_subscription *, filtered_sub, NULL, stasis_unsubscribe);
+	RAII_VAR(struct stasis_subscription *, other_sub, NULL, stasis_unsubscribe);
+	RAII_VAR(char *, test_data, NULL, ao2_cleanup);
+	RAII_VAR(struct stasis_message_type *, type, NULL, ao2_cleanup);
+	RAII_VAR(struct stasis_message *, dropped, NULL, ao2_cleanup);
+	RAII_VAR(struct stasis_message *, wanted, NULL, ao2_cleanup);
+	RAII_VAR(struct consumer *, filtered, NULL, ao2_cleanup);
+	RAII_VAR(struct consumer *, other, NULL, ao2_cleanup);
+
+	switch (cmd) {
+	case TEST_INIT:
+		info->name = __func__;
+		info->category = test_category;
+		info->summary = "Test dropping messages before they're queued";
+		info->description = "Test that a prefilter drops messages for its own subscription only";
+		return AST_TEST_NOT_RUN;
+	case TEST_EXECUTE:
+		break;
+	}
+
+	topic = stasis_topic_create("TestTopic");
+	ast_test_validate(test, NULL != topic);
+	parent = stasis_topic_create("ParentTestTopic");
+	ast_test_validate(test, NULL != parent);
+	forward = stasis_forward_all(topic, parent);
+	ast_test_validate(test, NULL != forward);
+
+	filtered = consumer_create(1);
+	ast_test_validate(test, NULL != filtered);
+	other = consumer_create(1);
+	ast_test_validate(test, NULL != other);
+
+	filtered_sub = stasis_subscribe(parent, consumer_exec, filtered);
+	ast_test_validate(test, NULL != filtered_sub);
+	ao2_ref(filtered, +1);
+	stasis_subscription_set_prefilter(filtered_sub, prefilter_cb);
+
+	other_sub = stasis_subscribe(parent, consumer_exec, other);
+	ast_test_validate(test, NULL != other_sub);
+	ao2_ref(other, +1);
+
+	test_data = ao2_alloc(1, NULL);
+	ast_test_validate(test, NULL != test_data);
+	ast_test_validate(test, stasis_message_type_create("TestMessage", NULL, &type) == STASIS_MESSAGE_TYPE_SUCCESS);
+	dropped = stasis_message_create(type, test_data);
+	ast_test_validate(test, NULL != dropped);
+	wanted = stasis_message_create(type, test_data);
+	ast_test_validate(test, NULL != wanted);
+
+	prefilter_drop = dropped;
+	stasis_publish(topic, dropped);
+	stasis_publish(topic, wanted);
+	/* The prefilter is called while publishing so this isn't needed any more */
+	prefilter_drop = NULL;
+
+	/* The other subscription gets both. The filtered one gets the second only. */
+	ast_test_validate(test, 2 == consumer_wait_for(other, 2));
+	ast_test_validate(test, 1 == consumer_wait_for(filtered, 1));
+	ast_test_validate(test, 1 == consumer_should_stay(filtered, 1));
+	ast_test_validate(test, wanted == filtered->messages_rxed[0]);
+
+	return AST_TEST_PASS;
+}
+
 AST_TEST_DEFINE(combo_filters)
 {
 	RAII_VAR(struct cts *, cts, NULL, ao2_cleanup);
@@ -2462,6 +2538,7 @@ static int unload_module(void)
 	AST_TEST_UNREGISTER(type_filters);
 	AST_TEST_UNREGISTER(formatter_filters);
 	AST_TEST_UNREGISTER(combo_filters);
+	AST_TEST_UNREGISTER(prefilter);
 	return 0;
 }
 
@@ -2494,6 +2571,7 @@ static int load_module(void)
 	AST_TEST_REGISTER(type_filters);
 	AST_TEST_REGISTER(formatter_filters);
 	AST_TEST_REGISTER(combo_filters);
+	AST_TEST_REGISTER(prefilter);
 	return AST_MODULE_LOAD_SUCCESS;
 }
 

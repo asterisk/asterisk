@@ -777,6 +777,33 @@ void stasis_subscription_accept_formatters(struct stasis_subscription *subscript
 	enum stasis_subscription_message_formatters formatters);
 
 /*!
+ * \brief Callback used to check a message before it's queued to a subscription.
+ *
+ * \param message Message that is about to be queued
+ *
+ * \retval non-zero if the subscription wants the message
+ * \retval 0 if the message should be dropped for this subscription
+ *
+ * \note This is called from the publisher's thread with the topic locked so it
+ * must be quick and it must not block.
+ */
+typedef int (*stasis_subscription_prefilter_cb)(struct stasis_message *message);
+
+/*!
+ * \brief Set a callback which can drop messages before they're queued.
+ *
+ * Other subscriptions to the same topic are not affected.
+ *
+ * \warning Replacing or removing a callback doesn't wait for a call which is
+ * already running.
+ *
+ * \param subscription Subscription to alter.
+ * \param prefilter Callback to use, or NULL for none.
+ */
+void stasis_subscription_set_prefilter(struct stasis_subscription *subscription,
+	stasis_subscription_prefilter_cb prefilter);
+
+/*!
  * \brief Get a bitmap of available formatters for a message type
  *
  * \param message_type Message type
