@@ -141,6 +141,9 @@
 
 #define DEFAULT_DTMF_TIMEOUT (150 * (8000 / 1000))	/*!< samples */
 
+#define DTMF_PAUSE_MS 50	/*!< Pause after a digit when the next one is written back to back */
+#define DTMF_MAX_AHEAD_MS 5000	/*!< A digit further ahead of the clock than this is on another timestamp base */
+
 #define ZFONE_PROFILE_ID 0x505a
 
 #define DEFAULT_LEARNING_MIN_SEQUENTIAL 4
@@ -442,6 +445,8 @@ struct ast_rtp {
 	unsigned int dtmf_samplerate_ms;  /*!< The sample rate of the current RTP stream in ms (sample rate / 1000) */
 	/* DTMF Transmission Variables */
 	unsigned int lastdigitts;
+	unsigned int lastdigitstart;	/*!< Timestamp of the last DTMF event sent */
+	int lastdigitmoved;	/*!< The last DTMF event was moved after the one before it */
 	char sending_digit;	/*!< boolean - are we sending digits */
 	char send_digit;	/*!< digit we are sending */
 	int send_payload;
@@ -4534,6 +4539,7 @@ static int ast_rtp_dtmf_begin(struct ast_rtp_instance *instance, char digit)
 	struct ast_rtp *rtp = ast_rtp_instance_get_data(instance);
 	struct ast_sockaddr remote_address = { {0,} };
 	int hdrlen = 12, res = 0, i = 0, payload = -1, sample_rate = -1;
+	int ahead, last_duration;
 	char data[256];
 	unsigned int *rtpheader = (unsigned int*)data;
 	RAII_VAR(struct ast_format *, payload_format, NULL, ao2_cleanup);
@@ -4604,10 +4610,30 @@ static int ast_rtp_dtmf_begin(struct ast_rtp_instance *instance, char digit)
 	ast_debug(1, "Sending digit '%d' at rate %d with payload %d\n", digit, sample_rate, payload);
 
 	rtp->dtmfmute = ast_tvadd(ast_tvnow(), ast_tv(0, 500000));
+	last_duration = rtp->send_duration;
 	rtp->send_duration = 160;
 	rtp->dtmf_samplerate_ms = (sample_rate / 1000);
 	rtp->lastts += calc_txstamp(rtp, NULL) * rtp->dtmf_samplerate_ms;
 	rtp->lastdigitts = rtp->lastts + rtp->send_duration;
+
+	/*
+	 * A bridge channel can write queued digits back to back, with no time between
+	 * the end of one and the start of the next. Receivers tell events apart by
+	 * their timestamps (RFC 4733 section 2.5.2.2), so if the clock has not passed
+	 * the start of the last event, start this one after the end of that event.
+	 * If the last event was itself moved, wait for its end, not just its start.
+	 */
+	ahead = (int) (rtp->lastdigitstart - rtp->lastts);
+	if (rtp->lastdigitmoved) {
+		ahead += last_duration;
+	}
+	rtp->lastdigitmoved = last_duration && ahead > 0
+		&& ahead < DTMF_MAX_AHEAD_MS * (int) rtp->dtmf_samplerate_ms;
+	if (rtp->lastdigitmoved) {
+		rtp->lastdigitts = rtp->lastdigitstart + last_duration
+			+ DTMF_PAUSE_MS * rtp->dtmf_samplerate_ms;
+	}
+	rtp->lastdigitstart = rtp->lastdigitts;
 
 	/* Create the actual packet that we will be sending */
 	rtpheader[0] = htonl((2 << 30) | (1 << 23) | (payload << 16) | (rtp->seqno));

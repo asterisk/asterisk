@@ -941,6 +941,76 @@ cleanup:
 }
 
 /* Unregister RTP regression tests when the module unloads. */
+AST_TEST_DEFINE(dtmf_back_to_back)
+{
+	RAII_VAR(struct ast_rtp_instance *, instance1, NULL, ast_rtp_instance_destroy);
+	RAII_VAR(struct ast_rtp_instance *, instance2, NULL, ast_rtp_instance_destroy);
+	RAII_VAR(struct ast_sched_context *, test_sched, NULL, ast_sched_context_destroy_wrapper);
+	struct ast_rtp_instance *instances[2];
+	const char *digits = "2006";
+	const char *digit;
+	char received[16] = "";
+	int i;
+
+	switch (cmd) {
+	case TEST_INIT:
+		info->name = "dtmf_back_to_back";
+		info->category = "/res/res_rtp/";
+		info->summary = "DTMF digits written back to back";
+		info->description =
+			"Writes DTMF digits with no time between them, then one more "
+			"100 ms later, and validates that the receiver gets them all.";
+		return AST_TEST_NOT_RUN;
+	case TEST_EXECUTE:
+		break;
+	}
+
+	test_sched = ast_sched_context_create();
+
+	if ((test_init_rtp_instances(&instance1, &instance2, test_sched, TEST_TYPE_NONE)) < 0) {
+		ast_log(LOG_ERROR, "Failed to initialize test!\n");
+		return AST_TEST_FAIL;
+	}
+
+	instances[0] = instance1;
+	instances[1] = instance2;
+	for (i = 0; i < ARRAY_LEN(instances); i++) {
+		struct ast_rtp_codecs *codecs = ast_rtp_instance_get_codecs(instances[i]);
+
+		ast_rtp_codecs_payloads_set_rtpmap_type(codecs, instances[i], 101,
+			"audio", "telephone-event", 0);
+		ast_rtp_codecs_payloads_xover(codecs, codecs, instances[i]);
+		ast_rtp_codecs_set_preferred_dtmf_format(codecs, 101, 8000);
+	}
+
+	for (digit = digits; *digit; digit++) {
+		ast_rtp_instance_dtmf_begin(instance1, *digit);
+		ast_rtp_instance_dtmf_end_with_duration(instance1, *digit, 100);
+	}
+	SLEEP_SPINNER(100);
+	ast_rtp_instance_dtmf_begin(instance1, '5');
+	ast_rtp_instance_dtmf_end_with_duration(instance1, '5', 100);
+
+	while (ast_wait_for_input(ast_rtp_instance_fd(instance2, 0), 100) > 0) {
+		struct ast_frame *frames = ast_rtp_instance_read(instance2, 0);
+		struct ast_frame *frame;
+
+		for (frame = frames; frame; frame = AST_LIST_NEXT(frame, frame_list)) {
+			size_t len = strlen(received);
+
+			if (frame->frametype == AST_FRAME_DTMF_END && len < sizeof(received) - 1) {
+				received[len] = frame->subclass.integer;
+			}
+		}
+		ast_frfree(frames);
+	}
+
+	ast_test_status_update(test, "Sent 20065, received %s\n", received);
+	ast_test_validate(test, !strcmp(received, "20065"));
+
+	return AST_TEST_PASS;
+}
+
 static int unload_module(void)
 {
 	AST_TEST_UNREGISTER(rtp_port_exhaustion);
@@ -955,6 +1025,7 @@ static int unload_module(void)
 	AST_TEST_UNREGISTER(remb_nominal);
 	AST_TEST_UNREGISTER(sr_rr_nominal);
 	AST_TEST_UNREGISTER(fir_nominal);
+	AST_TEST_UNREGISTER(dtmf_back_to_back);
 	return 0;
 }
 
@@ -973,6 +1044,7 @@ static int load_module(void)
 	AST_TEST_REGISTER(symmetric_rtp_stopped);
 	AST_TEST_REGISTER(payload_merge_abandoned_offer);
 	AST_TEST_REGISTER(payload_merge_preserves_preferences);
+	AST_TEST_REGISTER(dtmf_back_to_back);
 	return AST_MODULE_LOAD_SUCCESS;
 }
 
