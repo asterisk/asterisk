@@ -376,7 +376,9 @@ static void tps_shutdown(void)
 			while ((tps = ao2_iterator_next(&iter))) {
 				ast_log(LOG_ERROR, "  - Taskprocessor '%s' (queue size: %ld)\n",
 					tps->name, tps->tps_queue_size);
+				ast_taskprocessor_unreference(tps);
 			}
+			ao2_iterator_destroy(&iter);
 		}
 
 		ao2_cleanup(sorted_tps);
