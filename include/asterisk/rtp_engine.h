@@ -132,6 +132,10 @@ enum ast_rtp_property {
 	AST_RTP_PROPERTY_RETRANS_SEND,
 	/*! Enable REMB sending and receiving passthrough support */
 	AST_RTP_PROPERTY_REMB,
+	/*! Disable strict RTP */
+	AST_RTP_PROPERTY_DISABLE_STRICT_RTP,
+	/*! Disable symmetric RTP */
+	AST_RTP_PROPERTY_DISABLE_SYMMETRIC_RTP,
 
 	/*!
 	 * \brief Maximum number of RTP properties supported
