@@ -61,6 +61,8 @@
 #include "asterisk/indications.h"
 #include "asterisk/linkedlists.h"
 #include "asterisk/threadstorage.h"
+#include "asterisk/manager.h"
+#include "asterisk/utf8.h"
 #include "asterisk/test.h"
 #include "asterisk/module.h"
 #include "asterisk/astobj2.h"
@@ -68,6 +70,98 @@
 #include "asterisk/stasis_channels.h"
 #include "asterisk/json.h"
 #include "asterisk/format_cache.h"
+
+/*** DOCUMENTATION
+	<managerEvent language="en_US" name="GroupCreate">
+		<managerEventInstance class="EVENT_FLAG_DIALPLAN">
+			<synopsis>Raised when a group has been created. Note: GroupChannelAdd events will show which channels have been assigned this group@category</synopsis>
+			<syntax>
+				<parameter name="Category">
+					<para>The category portion of the group@category that has been created</para>
+				</parameter>
+				<parameter name="Group">
+					<para>The group portion of the group@category that has been created</para>
+				</parameter>
+			</syntax>
+		</managerEventInstance>
+	</managerEvent>
+	<managerEvent language="en_US" name="GroupChannelAdd">
+		<managerEventInstance class="EVENT_FLAG_DIALPLAN">
+			<synopsis>Raised when a channel is now a part of a group@category GROUP() assignment</synopsis>
+			<syntax>
+				<parameter name="Channel">
+					<para>Channel that is now part of this group@category</para>
+				</parameter>
+				<parameter name="Uniqueid">
+					<para>Uniqueid of the channel that is now part of this group@category</para>
+				</parameter>
+				<parameter name="Category">
+					<para>The category portion of the group@category of the GROUP() that the channel is now a part of</para>
+				</parameter>
+				<parameter name="Group">
+					<para>The group portion of the group@category of the GROUP() that the channel is now a part of</para>
+				</parameter>
+			</syntax>
+		</managerEventInstance>
+	</managerEvent>
+	<managerEvent language="en_US" name="GroupVarSet">
+		<managerEventInstance class="EVENT_FLAG_DIALPLAN">
+			<synopsis>Raised in response to when a Group Variable is set using GROUP_VAR() on a group@category GROUP()</synopsis>
+			<syntax>
+				<parameter name="Group">
+					<para>Name of the group that the variable was set on</para>
+				</parameter>
+				<parameter name="Category">
+					<para>Name of the category that the variable was set on</para>
+				</parameter>
+				<parameter name="Channel">
+					<para>Channel that caused the variable to be set, or <literal>none</literal></para>
+				</parameter>
+				<parameter name="Variable">
+					<para>The variable that was set</para>
+				</parameter>
+				<parameter name="Value">
+					<para>The value of the variable</para>
+				</parameter>
+				<parameter name="Uniqueid">
+					<para>Uniqueid of the channel that caused the variable to be set, or <literal>none</literal></para>
+				</parameter>
+			</syntax>
+		</managerEventInstance>
+	</managerEvent>
+	<managerEvent language="en_US" name="GroupChannelRemove">
+		<managerEventInstance class="EVENT_FLAG_DIALPLAN">
+			<synopsis>Raised when a channel is no longer part of a group@category GROUP() assignment</synopsis>
+			<syntax>
+				<parameter name="Channel">
+					<para>Channel that no longer is part of this group@category</para>
+				</parameter>
+				<parameter name="Uniqueid">
+					<para>Uniqueid of the channel that is no longer is part of this group</para>
+				</parameter>
+				<parameter name="Category">
+					<para>The category portion of the group@category of the GROUP() that the channel was a part of</para>
+				</parameter>
+				<parameter name="Group">
+					<para>The group portion of the group@category of the GROUP() that the channel was a part of</para>
+				</parameter>
+			</syntax>
+		</managerEventInstance>
+	</managerEvent>
+	<managerEvent language="en_US" name="GroupDestroy">
+		<managerEventInstance class="EVENT_FLAG_DIALPLAN">
+			<synopsis>Raised when a group has been completely removed. Note: GroupChannelRemove events will show which channels no longer are assigned to this group@category</synopsis>
+			<syntax>
+				<parameter name="Category">
+					<para>The category portion of the group@category that is no longer present</para>
+				</parameter>
+				<parameter name="Group">
+					<para>The group portion of the group@category that is no longer present</para>
+				</parameter>
+			</syntax>
+		</managerEventInstance>
+	</managerEvent>
+ ***/
 
 AST_THREADSTORAGE_PUBLIC(ast_str_thread_global_buf);
 
@@ -121,7 +215,8 @@ static void *shaun_of_the_dead(void *data)
 
 #define AST_MAX_FORMATS 10
 
-static AST_RWLIST_HEAD_STATIC(groups, ast_group_info);
+static AST_RWLIST_HEAD_STATIC(groups, ast_group_info);      /*!< List of channels that are in groups */
+static AST_RWLIST_HEAD_STATIC(groups_meta, ast_group_meta); /*!< List of groups and their metadata */
 
 /*!
  * \brief This function presents a dialtone and reads an extension into 'collect'
@@ -2171,6 +2266,9 @@ int ast_app_group_split_group(const char *data, char *group, int group_max, char
 	char *grp = NULL, *cat = NULL;
 
 	if (!ast_strlen_zero(data)) {
+		if (strlen(data) >= sizeof(tmp)) {
+			res = -1;
+		}
 		ast_copy_string(tmp, data, sizeof(tmp));
 		grp = tmp;
 		if ((cat = strchr(tmp, '@'))) {
@@ -2179,40 +2277,370 @@ int ast_app_group_split_group(const char *data, char *group, int group_max, char
 	}
 
 	if (!ast_strlen_zero(grp)) {
+		if (strlen(grp) >= group_max) {
+			res = -1;
+		}
 		ast_copy_string(group, grp, group_max);
 	} else {
 		*group = '\0';
 	}
 
 	if (!ast_strlen_zero(cat)) {
+		if (strlen(cat) >= category_max) {
+			res = -1;
+		}
 		ast_copy_string(category, cat, category_max);
 	}
 
 	return res;
 }
 
-int ast_app_group_set_channel(struct ast_channel *chan, const char *data)
-{
-	int res = 0;
-	char group[80] = "", category[80] = "";
-	struct ast_group_info *gi = NULL;
-	size_t len = 0;
+static struct stasis_topic *group_topic;
 
-	if (ast_app_group_split_group(data, group, sizeof(group), category, sizeof(category))) {
-		return -1;
+static struct ast_manager_event_blob *group_create_to_ami(struct stasis_message *message);
+static struct ast_manager_event_blob *group_destroy_to_ami(struct stasis_message *message);
+static struct ast_manager_event_blob *group_channel_add_to_ami(struct stasis_message *message);
+static struct ast_manager_event_blob *group_channel_remove_to_ami(struct stasis_message *message);
+static struct ast_manager_event_blob *group_var_set_to_ami(struct stasis_message *message);
+
+STASIS_MESSAGE_TYPE_DEFN(ast_app_group_create_type,
+	.to_ami = group_create_to_ami,
+	);
+STASIS_MESSAGE_TYPE_DEFN(ast_app_group_destroy_type,
+	.to_ami = group_destroy_to_ami,
+	);
+STASIS_MESSAGE_TYPE_DEFN(ast_app_group_channel_add_type,
+	.to_ami = group_channel_add_to_ami,
+	);
+STASIS_MESSAGE_TYPE_DEFN(ast_app_group_channel_remove_type,
+	.to_ami = group_channel_remove_to_ami,
+	);
+STASIS_MESSAGE_TYPE_DEFN(ast_app_group_var_set_type,
+	.to_ami = group_var_set_to_ami,
+	);
+
+struct stasis_topic *ast_app_group_topic(void)
+{
+	return group_topic;
+}
+
+/*!
+ * \internal
+ * \brief Append an AMI header taken from a group message to an event
+ *
+ * Groups, categories, group variables and their values are set by the dialplan,
+ * often from what a caller sent.  They are escaped like the value of a VarSet
+ * event, so they cannot add headers or events of their own.
+ */
+static int group_ami_append(struct ast_str **fields, const char *header, struct ast_json *json,
+	const char *key, int escape)
+{
+	const char *value = S_OR(ast_json_string_get(ast_json_object_get(json, key)), "");
+	char *escaped;
+	int res;
+
+	if (!escape || ast_strlen_zero(value)) {
+		return ast_str_append(fields, 0, "%s: %s\r\n", header, value) < 0 ? -1 : 0;
 	}
 
-	/* Calculate memory we will need if this is new */
-	len = sizeof(*gi) + strlen(group) + 1;
+	if (!(escaped = ast_escape_c_alloc(value))) {
+		return -1;
+	}
+	res = ast_str_append(fields, 0, "%s: %s\r\n", header, escaped);
+	ast_free(escaped);
+
+	return res < 0 ? -1 : 0;
+}
+
+static struct ast_manager_event_blob *group_event_to_ami(struct stasis_message *message,
+	const char *event, int has_channel, int has_variable)
+{
+	struct ast_json_payload *payload = stasis_message_data(message);
+	struct ast_manager_event_blob *blob = NULL;
+	struct ast_str *fields = ast_str_create(128);
+	int res = 0;
+
+	if (!fields) {
+		return NULL;
+	}
+
+	if (has_channel) {
+		res |= group_ami_append(&fields, "Channel", payload->json, "channel", 0);
+	}
+	res |= group_ami_append(&fields, "Category", payload->json, "category", 1);
+	res |= group_ami_append(&fields, "Group", payload->json, "group", 1);
+	if (has_variable) {
+		res |= group_ami_append(&fields, "Variable", payload->json, "variable", 1);
+		res |= group_ami_append(&fields, "Value", payload->json, "value", 1);
+	}
+	if (has_channel) {
+		res |= group_ami_append(&fields, "Uniqueid", payload->json, "uniqueid", 0);
+	}
+
+	if (!res) {
+		blob = ast_manager_event_blob_create(EVENT_FLAG_DIALPLAN, event, "%s", ast_str_buffer(fields));
+	}
+	ast_free(fields);
+
+	return blob;
+}
+
+static struct ast_manager_event_blob *group_create_to_ami(struct stasis_message *message)
+{
+	return group_event_to_ami(message, "GroupCreate", 0, 0);
+}
+
+static struct ast_manager_event_blob *group_destroy_to_ami(struct stasis_message *message)
+{
+	return group_event_to_ami(message, "GroupDestroy", 0, 0);
+}
+
+static struct ast_manager_event_blob *group_channel_add_to_ami(struct stasis_message *message)
+{
+	return group_event_to_ami(message, "GroupChannelAdd", 1, 0);
+}
+
+static struct ast_manager_event_blob *group_channel_remove_to_ami(struct stasis_message *message)
+{
+	return group_event_to_ami(message, "GroupChannelRemove", 1, 0);
+}
+
+static struct ast_manager_event_blob *group_var_set_to_ami(struct stasis_message *message)
+{
+	return group_event_to_ami(message, "GroupVarSet", 1, 1);
+}
+
+/*!
+ * \internal
+ * \brief Create a JSON string, replacing anything that is not valid UTF-8
+ */
+static struct ast_json *group_json_string(const char *value)
+{
+	struct ast_json *json;
+	size_t size = 0;
+	char *clean;
+
+	if (ast_utf8_replace_invalid_chars(NULL, &size, value, strlen(value)) == AST_UTF8_REPLACE_VALID) {
+		return ast_json_string_create(value);
+	}
+
+	if (!(clean = ast_malloc(size))) {
+		return NULL;
+	}
+	ast_utf8_replace_invalid_chars(clean, &size, value, strlen(value));
+	json = ast_json_string_create(clean);
+	ast_free(clean);
+
+	return json;
+}
+
+/*!
+ * \internal
+ * \brief Publish a group message to the group topic
+ *
+ * \param type         type of the message
+ * \param group        the group
+ * \param category     the category, NULL or empty for no category
+ * \param chan         the channel to report, NULL to report "none"
+ * \param has_channel  the message is about a channel
+ * \param variable     the group variable, NULL if the message is not about one
+ * \param value        the value of the group variable
+ *
+ * This only queues the message for the subscribers of the topic, they handle it
+ * in their own threads.  So it is safe to call while holding the group locks,
+ * which keeps the messages in the order the groups changed in.
+ */
+static void group_publish(struct stasis_message_type *type, const char *group, const char *category,
+	struct ast_channel *chan, int has_channel, const char *variable, const char *value)
+{
+	struct ast_json *json;
+	struct ast_json_payload *payload;
+	struct stasis_message *message;
+	int res = 0;
+
+	if (!type || !group_topic) {
+		/* The message type is declined in stasis.conf, or not started yet */
+		return;
+	}
+
+	if (!(json = ast_json_object_create())) {
+		return;
+	}
+
+	res |= ast_json_object_set(json, "group", group_json_string(group));
+	res |= ast_json_object_set(json, "category", group_json_string(S_OR(category, "")));
+	if (has_channel) {
+		res |= ast_json_object_set(json, "channel",
+			group_json_string(chan ? ast_channel_name(chan) : "none"));
+		res |= ast_json_object_set(json, "uniqueid",
+			group_json_string(chan ? ast_channel_uniqueid(chan) : "none"));
+	}
+	if (variable) {
+		res |= ast_json_object_set(json, "variable", group_json_string(variable));
+		res |= ast_json_object_set(json, "value", group_json_string(S_OR(value, "")));
+	}
+
+	payload = res ? NULL : ast_json_payload_create(json);
+	ast_json_unref(json);
+	if (!payload) {
+		return;
+	}
+
+	message = stasis_message_create(type, payload);
+	ao2_ref(payload, -1);
+	if (!message) {
+		return;
+	}
+
+	stasis_publish(group_topic, message);
+	ao2_ref(message, -1);
+}
+
+/*!
+ * \internal
+ * \brief Allocate a group assignment for a channel, with its group and category stored after it
+ */
+static struct ast_group_info *group_info_alloc(struct ast_channel *chan, const char *group, const char *category)
+{
+	struct ast_group_info *gi;
+	size_t group_len = strlen(group) + 1;
+	size_t len = sizeof(*gi) + group_len;
+
 	if (!ast_strlen_zero(category)) {
 		len += strlen(category) + 1;
 	}
 
+	if (!(gi = ast_calloc(1, len))) {
+		return NULL;
+	}
+
+	gi->chan = chan;
+	gi->group = (char *) gi + sizeof(*gi);
+	ast_copy_string(gi->group, group, group_len);
+	if (!ast_strlen_zero(category)) {
+		gi->category = gi->group + group_len;
+		ast_copy_string(gi->category, category, len - sizeof(*gi) - group_len);
+	}
+
+	return gi;
+}
+
+/*!
+ * \internal
+ * \brief Publish that a channel joined or left the group of an assignment
+ *
+ * \param type  ast_app_group_channel_add_type() or ast_app_group_channel_remove_type()
+ * \param gi    the group assignment
+ * \param chan  the channel to report, which differs from gi->chan during a masquerade
+ */
+static void group_publish_channel(struct stasis_message_type *type, struct ast_group_info *gi, struct ast_channel *chan)
+{
+	group_publish(type, gi->group, gi->category, chan, 1, NULL, NULL);
+}
+
+/*!
+ * \internal
+ * \brief Get the metadata of a group@category for a new member, creating the group if needed
+ *
+ * \pre The groups list is write locked
+ *
+ * \return The metadata, with the new member counted
+ * \retval NULL on allocation failure
+ */
+static struct ast_group_meta *group_meta_join(const char *group, const char *category)
+{
+	struct ast_group_meta *gmi;
+
+	AST_RWLIST_WRLOCK(&groups_meta);
+	AST_RWLIST_TRAVERSE(&groups_meta, gmi, group_meta_list) {
+		if (!strcasecmp(gmi->group, group) && !strcasecmp(gmi->category, category)) {
+			break; /* We only have one list item per group@category */
+		}
+	}
+
+	if (!gmi) {
+		if (!(gmi = ast_calloc(1, sizeof(*gmi)))) {
+			AST_RWLIST_UNLOCK(&groups_meta);
+			return NULL;
+		}
+
+		ast_copy_string(gmi->group, group, sizeof(gmi->group));
+		ast_copy_string(gmi->category, category, sizeof(gmi->category));
+		AST_RWLIST_INSERT_TAIL(&groups_meta, gmi, group_meta_list);
+
+		group_publish(ast_app_group_create_type(), gmi->group, gmi->category, NULL, 0, NULL, NULL);
+	}
+
+	gmi->num_channels++;
+
+	AST_RWLIST_UNLOCK(&groups_meta);
+
+	return gmi;
+}
+
+/*!
+ * \internal
+ * \brief Free a group assignment that has been removed from the groups list
+ *
+ * The group is destroyed, with its group variables, when this was its last member.
+ *
+ * \pre The groups list is write locked
+ */
+static void group_info_destroy(struct ast_group_info *gi)
+{
+	struct ast_group_meta *gmi = gi->meta;
+	struct ast_var_t *vardata;
+
+	ast_free(gi);
+
+	AST_RWLIST_WRLOCK(&groups_meta);
+	if (--gmi->num_channels > 0) {
+		AST_RWLIST_UNLOCK(&groups_meta);
+		return;
+	}
+	AST_RWLIST_REMOVE(&groups_meta, gmi, group_meta_list);
+	group_publish(ast_app_group_destroy_type(), gmi->group, gmi->category, NULL, 0, NULL, NULL);
+	AST_RWLIST_UNLOCK(&groups_meta);
+
+	while ((vardata = AST_LIST_REMOVE_HEAD(&gmi->varshead, entries))) {
+		ast_var_delete(vardata);
+	}
+	ast_free(gmi);
+}
+
+int ast_app_group_set_channel(struct ast_channel *chan, const char *data)
+{
+	int res = 0;
+	char group[AST_MAX_GROUP_LEN] = "", category[AST_MAX_CATEGORY_LEN] = "";
+	struct ast_group_info *gi = NULL;
+
+	if (!chan) {
+		ast_log(LOG_WARNING, "Group '%s' not set, no channel was provided\n", S_OR(data, ""));
+		return -1;
+	}
+
+	if (ast_app_group_split_group(data, group, sizeof(group), category, sizeof(category))) {
+		ast_log(LOG_WARNING, "<%s> Group '%s' not set, a group is limited to %d and a category to %d characters\n",
+			ast_channel_name(chan), S_OR(data, ""), AST_MAX_GROUP_LEN - 1, AST_MAX_CATEGORY_LEN - 1);
+		return -1;
+	}
+
+	/* Remove previous group assignment within this category if there is one */
 	AST_RWLIST_WRLOCK(&groups);
 	AST_RWLIST_TRAVERSE_SAFE_BEGIN(&groups, gi, group_list) {
 		if ((gi->chan == chan) && ((ast_strlen_zero(category) && ast_strlen_zero(gi->category)) || (!ast_strlen_zero(gi->category) && !strcasecmp(gi->category, category)))) {
+			if (!ast_strlen_zero(group) && !strcasecmp(gi->group, group)) {
+				/* Already a member of this group@category.  Leave the assignment, the
+				 * member count and the group variables alone. */
+				AST_RWLIST_UNLOCK(&groups);
+				return 0;
+			}
+
+			group_publish_channel(ast_app_group_channel_remove_type(), gi, chan);
+
+			/* The group goes too if this was its last channel */
 			AST_RWLIST_REMOVE_CURRENT(group_list);
-			ast_free(gi);
+			group_info_destroy(gi);
 			break;
 		}
 	}
@@ -2220,15 +2648,15 @@ int ast_app_group_set_channel(struct ast_channel *chan, const char *data)
 
 	if (ast_strlen_zero(group)) {
 		/* Enable unsetting the group */
-	} else if ((gi = ast_calloc(1, len))) {
-		gi->chan = chan;
-		gi->group = (char *) gi + sizeof(*gi);
-		strcpy(gi->group, group);
-		if (!ast_strlen_zero(category)) {
-			gi->category = (char *) gi + sizeof(*gi) + strlen(group) + 1;
-			strcpy(gi->category, category);
+	} else if ((gi = group_info_alloc(chan, group, category))) {
+		if (!(gi->meta = group_meta_join(group, category))) {
+			/* Without its metadata the assignment could not be counted or hold variables */
+			ast_free(gi);
+			res = -1;
+		} else {
+			AST_RWLIST_INSERT_TAIL(&groups, gi, group_list);
+			group_publish_channel(ast_app_group_channel_add_type(), gi, chan);
 		}
-		AST_RWLIST_INSERT_TAIL(&groups, gi, group_list);
 	} else {
 		res = -1;
 	}
@@ -2236,6 +2664,110 @@ int ast_app_group_set_channel(struct ast_channel *chan, const char *data)
 	AST_RWLIST_UNLOCK(&groups);
 
 	return res;
+}
+
+int ast_app_group_set_var(struct ast_channel *chan, const char *group, const char *category, const char *name, const char *value)
+{
+	struct ast_group_meta *gmi = NULL;
+	struct varshead *headp;
+	struct ast_var_t *variable = NULL;
+	struct ast_var_t *new_variable;
+	int res = -1;
+
+	if (!category) {
+		category = "";
+	}
+
+	if (!group || !name) {
+		ast_log(LOG_WARNING, "<%s> GROUP variable assignment failed for %s@%s, group/name cannot be NULL, group variable '%s' not set\n",
+			chan ? ast_channel_name(chan) : "none", S_OR(group, ""), category, S_OR(name, ""));
+		return -2;
+	}
+
+	if (!value) {
+		value = "";
+	}
+
+	/* Find our group meta data */
+	AST_RWLIST_WRLOCK(&groups_meta);
+	AST_RWLIST_TRAVERSE(&groups_meta, gmi, group_meta_list) {
+		if ((strcasecmp(gmi->group, group) != 0) || (strcasecmp(gmi->category, category) != 0)) {
+			continue;
+		}
+
+		/* Create the new value before removing the old one, so a failure leaves
+		 * the variable as it was */
+		new_variable = ast_var_assign(name, value);
+		if (!new_variable) {
+			res = -3;
+			break;
+		}
+
+		headp = &gmi->varshead;
+
+		AST_LIST_TRAVERSE_SAFE_BEGIN(headp, variable, entries) {
+			if (strcasecmp(ast_var_name(variable), name) == 0) {
+				/* there is already such a variable, nuke it so we can replace it */
+				AST_LIST_REMOVE_CURRENT(entries);
+				ast_var_delete(variable);
+				break;
+			}
+		}
+		AST_LIST_TRAVERSE_SAFE_END;
+
+		AST_LIST_INSERT_HEAD(headp, new_variable, entries);
+		group_publish(ast_app_group_var_set_type(), gmi->group, gmi->category, chan, 1, name, value);
+
+		res = 0;
+		break; /* We only have one list item per group@category */
+	}
+	AST_RWLIST_UNLOCK(&groups_meta);
+
+	if (res == -1) {
+		ast_log(LOG_WARNING, "<%s> GROUP assignment %s@%s doesn't exist, group variable '%s' not set\n", chan ? ast_channel_name(chan) : "none", group, category, name);
+	} else if (res == -3) {
+		ast_log(LOG_ERROR, "<%s> Unable to allocate group variable '%s' for %s@%s\n", chan ? ast_channel_name(chan) : "none", name, group, category);
+	}
+
+	return res;
+}
+
+char *ast_app_group_get_var(const char *group, const char *category, const char *name)
+{
+	struct ast_group_meta *gmi = NULL;
+	struct varshead *headp;
+	char *return_value;
+	struct ast_var_t *ast_var;
+
+	if (!group || !name) {
+		return NULL;
+	}
+
+	if (!category) {
+		category = "";
+	}
+
+	/* Find our group meta data */
+	AST_RWLIST_RDLOCK(&groups_meta);
+	AST_RWLIST_TRAVERSE(&groups_meta, gmi, group_meta_list) {
+		if ((strcasecmp(gmi->group, group) != 0) || (strcasecmp(gmi->category, category) != 0)) {
+			continue;
+		}
+
+		headp = &gmi->varshead;
+
+		AST_LIST_TRAVERSE(headp, ast_var, entries) {
+			if (!strcasecmp(ast_var_name(ast_var), name)) {
+				return_value = ast_strdup(ast_var_value(ast_var));
+				AST_RWLIST_UNLOCK(&groups_meta);
+
+				return return_value;
+			}
+		}
+	}
+	AST_RWLIST_UNLOCK(&groups_meta);
+
+	return NULL;
 }
 
 int ast_app_group_get_count(const char *group, const char *category)
@@ -2276,6 +2808,7 @@ int ast_app_group_match_get_count(const char *groupmatch, const char *category)
 		return 0;
 	}
 
+	/* if regex compilation fails, return zero matches */
 	if (!ast_strlen_zero(category) && regcomp(&regexbuf_category, category, REG_EXTENDED | REG_NOSUB)) {
 		ast_log(LOG_ERROR, "Regex compile failed on: %s\n", category);
 		regfree(&regexbuf_group);
@@ -2298,18 +2831,64 @@ int ast_app_group_match_get_count(const char *groupmatch, const char *category)
 	return count;
 }
 
+/*!
+ * \internal
+ * \brief Check if a channel has an assignment in a category
+ *
+ * \param chan      the channel
+ * \param category  the category, NULL or empty for no category
+ * \param inherit   only count an assignment with all of these inherit flags, 0 for any
+ *
+ * \pre The groups list is locked
+ */
+static int group_in_category(struct ast_channel *chan, const char *category, unsigned int inherit)
+{
+	struct ast_group_info *gi;
+
+	AST_RWLIST_TRAVERSE(&groups, gi, group_list) {
+		if (gi->chan == chan && (gi->inherit & inherit) == inherit
+			&& !strcasecmp(S_OR(gi->category, ""), S_OR(category, ""))) {
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
 int ast_app_group_update(struct ast_channel *old, struct ast_channel *new)
 {
 	struct ast_group_info *gi = NULL;
 
+	/* The masquerade has already swapped the names and uniqueids of old and new.
+	 * An assignment of old was announced with the name and uniqueid that new has
+	 * now, and an assignment of new with those that old has now. */
 	AST_RWLIST_WRLOCK(&groups);
 	AST_RWLIST_TRAVERSE_SAFE_BEGIN(&groups, gi, group_list) {
 		if (gi->chan == old) {
-			gi->chan = new;
+			if (!group_in_category(new, gi->category, AST_GROUP_INHERIT_MASQUERADE)) {
+				/* keep channel groups on transfer */
+				gi->chan = new;
+				continue;
+			}
+			/* new keeps its own assignment in this category */
+			group_publish_channel(ast_app_group_channel_remove_type(), gi, new);
 		} else if (gi->chan == new) {
-			AST_RWLIST_REMOVE_CURRENT(group_list);
-			ast_free(gi);
+			if (gi->inherit & AST_GROUP_INHERIT_MASQUERADE) {
+				/* Kept.  It was announced for the name and uniqueid that old
+				 * has now, so announce it again for new. */
+				group_publish_channel(ast_app_group_channel_remove_type(), gi, old);
+				group_publish_channel(ast_app_group_channel_add_type(), gi, new);
+				continue;
+			}
+			/* The group assignments of old replace those of new, so drop
+			 * any that new already had. */
+			group_publish_channel(ast_app_group_channel_remove_type(), gi, old);
+		} else {
+			continue;
 		}
+
+		AST_RWLIST_REMOVE_CURRENT(group_list);
+		group_info_destroy(gi);
 	}
 	AST_RWLIST_TRAVERSE_SAFE_END;
 	AST_RWLIST_UNLOCK(&groups);
@@ -2317,16 +2896,82 @@ int ast_app_group_update(struct ast_channel *old, struct ast_channel *new)
 	return 0;
 }
 
+int ast_app_group_set_inherit(struct ast_channel *chan, const char *group, const char *category, unsigned int flags)
+{
+	struct ast_group_info *gi;
+	int res = -1;
+
+	if (!chan || ast_strlen_zero(group)) {
+		return -1;
+	}
+
+	AST_RWLIST_WRLOCK(&groups);
+	AST_RWLIST_TRAVERSE(&groups, gi, group_list) {
+		if (gi->chan == chan && !strcasecmp(gi->group, group)
+			&& !strcasecmp(S_OR(gi->category, ""), S_OR(category, ""))) {
+			gi->inherit = flags;
+			res = 0;
+			break;
+		}
+	}
+	AST_RWLIST_UNLOCK(&groups);
+
+	return res;
+}
+
+/* Remove all channels from the given group */
+int ast_app_group_remove_all_channels(const char *group, const char *category)
+{
+	struct ast_group_info *gi = NULL;
+	int removed = 0;
+
+	if (ast_strlen_zero(group)) {
+		ast_log(LOG_WARNING, "Group Remove: A group is required\n");
+		return -1;
+	}
+
+	if (!category) {
+		category = "";
+	}
+
+	/* Traverse group@category channel assignments */
+	AST_RWLIST_WRLOCK(&groups);
+	AST_RWLIST_TRAVERSE_SAFE_BEGIN(&groups, gi, group_list) {
+		if (strcasecmp(gi->group, group) || strcasecmp(S_OR(gi->category, ""), category)) {
+			/* Need to match group@category exactly */
+			continue;
+		}
+
+		group_publish_channel(ast_app_group_channel_remove_type(), gi, gi->chan);
+
+		AST_RWLIST_REMOVE_CURRENT(group_list);
+		group_info_destroy(gi);
+
+		removed++;
+	}
+	AST_RWLIST_TRAVERSE_SAFE_END;
+	AST_RWLIST_UNLOCK(&groups);
+
+	return removed;
+}
+
 int ast_app_group_discard(struct ast_channel *chan)
 {
 	struct ast_group_info *gi = NULL;
 
+	/* Find and remove all groups associated to this channel */
 	AST_RWLIST_WRLOCK(&groups);
 	AST_RWLIST_TRAVERSE_SAFE_BEGIN(&groups, gi, group_list) {
-		if (gi->chan == chan) {
-			AST_RWLIST_REMOVE_CURRENT(group_list);
-			ast_free(gi);
+		if (gi->chan != chan) {
+			continue;
 		}
+
+		group_publish_channel(ast_app_group_channel_remove_type(), gi, chan);
+
+		/* Remove this group assignment for this channel, the group goes too if
+		 * this was its last channel */
+		AST_RWLIST_REMOVE_CURRENT(group_list);
+		group_info_destroy(gi);
 	}
 	AST_RWLIST_TRAVERSE_SAFE_END;
 	AST_RWLIST_UNLOCK(&groups);
@@ -2352,6 +2997,21 @@ struct ast_group_info *ast_app_group_list_head(void)
 int ast_app_group_list_unlock(void)
 {
 	return AST_RWLIST_UNLOCK(&groups);
+}
+
+int ast_app_group_meta_rdlock(void)
+{
+	return AST_RWLIST_RDLOCK(&groups_meta);
+}
+
+struct ast_group_meta *ast_app_group_meta_head(void)
+{
+	return AST_RWLIST_FIRST(&groups_meta);
+}
+
+int ast_app_group_meta_unlock(void)
+{
+	return AST_RWLIST_UNLOCK(&groups_meta);
 }
 
 unsigned int __ast_app_separate_args(char *buf, char delim, int remove_chars, char **array, int arraylen)
@@ -3361,6 +4021,13 @@ static void app_cleanup(void)
 	queue_topic_pool = NULL;
 	ao2_cleanup(queue_topic_all);
 	queue_topic_all = NULL;
+	ao2_cleanup(group_topic);
+	group_topic = NULL;
+	STASIS_MESSAGE_TYPE_CLEANUP(ast_app_group_create_type);
+	STASIS_MESSAGE_TYPE_CLEANUP(ast_app_group_destroy_type);
+	STASIS_MESSAGE_TYPE_CLEANUP(ast_app_group_channel_add_type);
+	STASIS_MESSAGE_TYPE_CLEANUP(ast_app_group_channel_remove_type);
+	STASIS_MESSAGE_TYPE_CLEANUP(ast_app_group_var_set_type);
 }
 
 int app_init(void)
@@ -3375,6 +4042,17 @@ int app_init(void)
 	}
 	queue_topic_pool = stasis_topic_pool_create(queue_topic_all);
 	if (!queue_topic_pool) {
+		return -1;
+	}
+	group_topic = stasis_topic_create("group:all");
+	if (!group_topic) {
+		return -1;
+	}
+	if (STASIS_MESSAGE_TYPE_INIT(ast_app_group_create_type)
+		|| STASIS_MESSAGE_TYPE_INIT(ast_app_group_destroy_type)
+		|| STASIS_MESSAGE_TYPE_INIT(ast_app_group_channel_add_type)
+		|| STASIS_MESSAGE_TYPE_INIT(ast_app_group_channel_remove_type)
+		|| STASIS_MESSAGE_TYPE_INIT(ast_app_group_var_set_type)) {
 		return -1;
 	}
 	return 0;
