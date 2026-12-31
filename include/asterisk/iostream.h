@@ -147,6 +147,24 @@ int ast_iostream_get_fd(struct ast_iostream *stream);
 int ast_iostream_wait_for_input(struct ast_iostream *stream, int timeout);
 
 /*!
+ * \brief Look at data already buffered in the iostream without consuming it.
+ * \since 20.23.0
+ * \since 22.13.0
+ * \since 23.7.0
+ * \since 24.1.0
+ *
+ * This never reads from the file descriptor so it won't block.
+ *
+ * \param stream A pointer to an iostream
+ * \param buffer The buffer to copy the data to
+ * \param size The maximum number of bytes to copy
+ * \param[out] available The total number of bytes buffered
+ *
+ * \return The number of bytes copied to buffer
+ */
+size_t ast_iostream_peek_buffered(struct ast_iostream *stream, void *buffer, size_t size, size_t *available);
+
+/*!
  * \brief Make an iostream non-blocking.
  *
  * \param stream A pointer to an iostream

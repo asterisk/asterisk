@@ -607,8 +607,9 @@ static struct ast_frame *create_frame_from_buffer(struct websocket_pvt *instance
  *
  *   The websocket fd (WS_WEBSOCKET_FDNO) which gets triggered when
  *   there's incoming data to read from the websocket.  In this case,
- *   we read the data and put it ON the queue.  If in unbuffered mode,
- *   we'll read it off the queue immediately and return it.  If not in
+ *   we read the data and put it ON the queue, repeating if there are more
+ *   messages in the TLS buffer.  If in unbuffered mode, we'll read a frame
+ *   off the queue after each message and return them all.  If not in
  *   unbuffered mode, we'll return a null frame now and the frame read
  *   will be processed by the timer tick when it comes to the head
  *   of the queue.
@@ -636,14 +637,32 @@ static struct ast_frame *webchan_read(struct ast_channel *ast)
 	}
 
 	if (fdno == WS_WEBSOCKET_FDNO) {
-		read_from_ws_and_queue(instance);
-		if (!instance->unbuffered) {
-			return &ast_null_frame;
-		}
-	} else {
-		if (ast_timer_get_event(instance->timer) == AST_TIMING_EVENT_EXPIRED) {
-			ast_timer_ack(instance->timer, 1);
-		}
+		AST_LIST_HEAD_NOLOCK(, ast_frame) frames = AST_LIST_HEAD_NOLOCK_INIT_VALUE;
+
+		/*
+		 * A TLS record can hold more than one message and poll won't tell us
+		 * about the ones OpenSSL has already buffered, so read those now.
+		 * Don't read a partial one as that would block with the channel locked.
+		 * We'll be triggered again when the rest of it arrives.
+		 */
+		do {
+			read_from_ws_and_queue(instance);
+			/*
+			 * Only dequeue one frame per message.  There may still be buffered
+			 * media in the queue and we don't want to send it all at once.
+			 */
+			if (instance->unbuffered && (native_frame = dequeue_frame(instance))) {
+				AST_LIST_INSERT_TAIL(&frames, native_frame, frame_list);
+			}
+		} while (instance->websocket
+			&& !(ast_channel_softhangup_internal_flag(ast) & AST_SOFTHANGUP_DEV)
+			&& ast_websocket_has_buffered_frame(instance->websocket));
+
+		return AST_LIST_EMPTY(&frames) ? &ast_null_frame : AST_LIST_FIRST(&frames);
+	}
+
+	if (ast_timer_get_event(instance->timer) == AST_TIMING_EVENT_EXPIRED) {
+		ast_timer_ack(instance->timer, 1);
 	}
 
 	native_frame = dequeue_frame(instance);
