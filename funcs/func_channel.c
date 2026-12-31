@@ -142,7 +142,11 @@
 						<para>R/O format currently being read.</para>
 					</enum>
 					<enum name="audionativeformat">
-						<para>R/O format used natively for audio.</para>
+						<para>R/W format used natively for audio.</para>
+						<para>You can write a new value to change the audio format during
+						a call and exert more control over where transcoding happens, e.g.
+						if you have Local channels between channels with different formats.</para>
+						<para>Writing is only supported on Local channels.</para>
 					</enum>
 					<enum name="audiowriteformat">
 						<para>R/O format currently being written.</para>
