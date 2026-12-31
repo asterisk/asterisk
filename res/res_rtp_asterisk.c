@@ -946,6 +946,45 @@ static void pj_thread_register_check(void)
 	return;
 }
 
+/*! \pre The transport instance is locked. */
+static int ice_rtp_source_matches(struct ast_rtp *rtp, const struct ast_sockaddr *source, int use_srtp)
+{
+	pj_ice_sess *ice;
+	unsigned int i;
+	unsigned int count;
+	int match = 0;
+
+	if (!rtp->ice || !rtp->ice_media_started) {
+		return 0;
+	}
+
+	ice = rtp->ice->real_ice;
+	pj_thread_register_check();
+
+	/* ICE callbacks can take the instance lock while holding the group lock. */
+	if (pj_grp_lock_tryacquire(ice->grp_lock) != PJ_SUCCESS) {
+		return 0;
+	}
+
+	/* PJNATH includes peer-reflexive candidates. A remote candidate
+	 * may not be in the valid list when ICE completes. Only allow
+	 * such a source if the packet will be authenticated by SRTP.
+	 */
+	count = use_srtp ? ice->rcand_cnt : ice->valid_list.count;
+	for (i = 0; i < count; ++i) {
+		const pj_ice_sess_cand *candidate = use_srtp ? &ice->rcand[i] : ice->valid_list.checks[i].rcand;
+
+		if (candidate->comp_id == AST_RTP_ICE_COMPONENT_RTP
+			&& !ast_sockaddr_pj_sockaddr_cmp(source, &candidate->addr)) {
+			match = 1;
+			break;
+		}
+	}
+	pj_grp_lock_release(ice->grp_lock);
+
+	return match;
+}
+
 static int ice_create(struct ast_rtp_instance *instance, struct ast_sockaddr *addr,
 	int port, int replace);
 
@@ -8109,6 +8148,23 @@ static struct ast_frame *ast_rtp_interpret(struct ast_rtp_instance *instance, st
 		return AST_LIST_FIRST(&frames) ? AST_LIST_FIRST(&frames) : &ast_null_frame;
 	}
 
+#ifdef HAVE_PJPROJECT
+	/* ast_rtp_read accepted this ICE source and SRTP, if in use, has
+	 * authenticated the packet. Buffered packets may belong to a different
+	 * source, so only switch on the transport's current packet.
+	 */
+	if (rtp->strict_rtp_state == STRICT_RTP_CLOSED
+		&& ast_sockaddr_cmp(&rtp->strict_rtp_address, remote_address)) {
+		struct ast_rtp *transport_rtp = rtp->bundled ? ast_rtp_instance_get_data(rtp->bundled) : rtp;
+
+		if (read_area == transport_rtp->rawdata + AST_FRIENDLY_OFFSET) {
+			ast_verb(4, "%p -- Strict RTP switching to ICE candidate %s as source\n",
+				rtp, ast_sockaddr_stringify(remote_address));
+			ast_sockaddr_copy(&rtp->strict_rtp_address, remote_address);
+		}
+	}
+#endif
+
 	/* Only non-bundled instances can change/learn the remote's SSRC implicitly. */
 	if (!bundled) {
 		/* Force a marker bit and change SSRC if the SSRC changes */
@@ -8477,6 +8533,9 @@ static int should_drop_packets(struct ast_sockaddr *addr)
 static struct ast_frame *ast_rtp_read(struct ast_rtp_instance *instance, int rtcp)
 {
 	struct ast_rtp *rtp = ast_rtp_instance_get_data(instance);
+#ifdef HAVE_PJPROJECT
+	struct ast_rtp *transport_rtp = rtp;
+#endif
 	struct ast_srtp *srtp;
 	RAII_VAR(struct ast_rtp_instance *, child, NULL, rtp_instance_unlock);
 	struct ast_sockaddr addr;
@@ -8724,10 +8783,18 @@ static struct ast_frame *ast_rtp_read(struct ast_rtp_instance *instance, int rtc
 		 * interfering with the RTP stream after the learning period.
 		 * An attacker could manage to get an RTCP packet redirected to
 		 * them which can contain the SSRC value.
+		 * ICE candidates are checked separately below.
 		 */
 		if (!ast_sockaddr_cmp(&rtp->strict_rtp_address, &addr)) {
 			break;
 		}
+#ifdef HAVE_PJPROJECT
+		if (ice_rtp_source_matches(transport_rtp, &addr, res_srtp && srtp)) {
+			ast_debug_rtp(1, "(%p) RTP %p -- Allowing packet from ICE candidate %s\n",
+				instance, rtp, ast_sockaddr_stringify(&addr));
+			break;
+		}
+#endif
 		ast_debug_rtp(1, "(%p) RTP %p -- Received packet from %s, dropping due to strict RTP protection.\n",
 			instance, rtp, ast_sockaddr_stringify(&addr));
 #ifdef TEST_FRAMEWORK
