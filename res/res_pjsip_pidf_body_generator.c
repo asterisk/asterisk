@@ -56,6 +56,7 @@ static int pidf_generate_body_content(void *body, void *data)
 	char sanitized[PJSIP_MAX_URL_SIZE];
 	pjpidf_pres *pres = body;
 	struct ast_sip_exten_state_data *state_data = data;
+	char *local = ast_strdupa(state_data->local);
 
 	ast_sip_presence_exten_state_to_str(state_data->exten_state, &statestring,
 			&pidfstate, &pidfnote, &local_state, 0);
@@ -71,7 +72,7 @@ static int pidf_generate_body_content(void *body, void *data)
 		return -1;
 	}
 
-	ast_sip_sanitize_xml(state_data->remote, sanitized, sizeof(sanitized));
+	ast_sip_sanitize_xml(ast_strip_quoted(local, "<", ">"), sanitized, sizeof(sanitized));
 	pjpidf_tuple_set_contact(state_data->pool, tuple, pj_cstr(&contact, sanitized));
 	pjpidf_tuple_set_contact_prio(state_data->pool, tuple, pj_cstr(&priority, "1"));
 	pjpidf_status_set_basic_open(pjpidf_tuple_get_status(tuple),
