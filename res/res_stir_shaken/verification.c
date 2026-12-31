@@ -237,8 +237,8 @@ static int is_cert_cache_entry_expired(char *expiration)
 		SCOPE_EXIT_RTN_VALUE(1, "Couldn't convert expiration string '%s' to ulong",
 			expiration);
 	}
-	ast_trace(2, "Expiration comparison: exp: %" PRIu64 "  curr: %" PRIu64 "  Diff: %" PRIu64 ".\n",
-		expires.tv_sec, current_time.tv_sec, expires.tv_sec - current_time.tv_sec);
+	ast_trace(2, "Expiration comparison: exp: %lld  curr: %lld  Diff: %lld.\n",
+		(long long) expires.tv_sec, (long long) current_time.tv_sec, (long long) (expires.tv_sec - current_time.tv_sec));
 
 	res = (ast_tvcmp(current_time, expires) == -1 ? 0 : 1);
 	SCOPE_EXIT_RTN_VALUE(res , "entry was %sexpired\n", res ? "" : "not ");
@@ -775,9 +775,9 @@ static enum ast_stir_shaken_vs_response_code check_date_header(
 	current_timeval = ast_tvnow();
 
 	time_diff = ast_tvdiff_ms(current_timeval, date_hdr_timeval);
-	ast_trace(3, "%zu  %zu  %zu %d\n", current_timeval.tv_sec,
-		date_hdr_timeval.tv_sec,
-		(current_timeval.tv_sec - date_hdr_timeval.tv_sec), (int)time_diff);
+	ast_trace(3, "%lld  %lld  %lld %d\n", (long long) current_timeval.tv_sec,
+		(long long) date_hdr_timeval.tv_sec,
+		(long long) (current_timeval.tv_sec - date_hdr_timeval.tv_sec), (int)time_diff);
 	if (time_diff < 0) {
 		/* An INVITE from the future! */
 		SCOPE_EXIT_LOG_RTN_VALUE(AST_STIR_SHAKEN_VS_DATE_HDR_EXPIRED,
@@ -989,8 +989,8 @@ enum ast_stir_shaken_vs_response_code
 		SCOPE_EXIT_LOG_RTN_VALUE(AST_STIR_SHAKEN_VS_NO_IAT, LOG_ERROR,
 			"%s: No 'iat' in Identity header\n", ctx->tag);
 	}
-	ast_trace(1, "date_hdr: %zu  iat: %zu\n",
-		ctx->date_hdr_time, iat);
+	ast_trace(1, "date_hdr: %lld  iat: %lld\n",
+		(long long) ctx->date_hdr_time, (long long) iat);
 
 	if (iat + ctx->eprofile->vcfg_common.max_iat_age < now_s) {
 		SCOPE_EXIT_RTN_VALUE(AST_STIR_SHAKEN_VS_IAT_EXPIRED,

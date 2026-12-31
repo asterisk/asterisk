@@ -1339,13 +1339,13 @@ static int auto_unload_resource(const char *resource_name, enum ast_module_unloa
 		if (graceful_unload_possible(mod, dependents)) {
 			int i, res = 0;
 			size_t num_deps = AST_VECTOR_SIZE(dependents);
-			ast_debug(1, "%lu module%s will need to be unloaded\n", AST_VECTOR_SIZE(dependents), ESS(AST_VECTOR_SIZE(dependents)));
+			ast_debug(1, "%zu module%s will need to be unloaded\n", AST_VECTOR_SIZE(dependents), ESS(AST_VECTOR_SIZE(dependents)));
 			/* Unload from the end, since the last module was the first one added, which means it isn't a dependency of anything else. */
 			for (i = AST_VECTOR_SIZE(dependents) - 1; i >= 0; i--) {
 				const char *depname = AST_VECTOR_GET(dependents, i);
 				res = ast_unload_resource(depname, force);
 				if (res) {
-					ast_log(LOG_WARNING, "Failed to unload %lu module%s automatically (%s could not be unloaded)\n", num_deps, ESS(num_deps), depname);
+					ast_log(LOG_WARNING, "Failed to unload %zu module%s automatically (%s could not be unloaded)\n", num_deps, ESS(num_deps), depname);
 					/* To be polite, load modules that we already unloaded,
 					 * to try to leave things the way they were when we started. */
 					for (i++; i < num_deps; i++) {
