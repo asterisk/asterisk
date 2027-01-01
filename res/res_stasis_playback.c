@@ -253,6 +253,10 @@ static int playback_first_update(struct stasis_app_playback *playback,
 		res = -1;
 	} else {
 		res = 0;
+		playback->controllable =
+			ast_begins_with(playback->media, SOUND_URI_SCHEME)
+			|| ast_begins_with(playback->media, RECORDING_URI_SCHEME)
+			|| ast_begins_with(playback->media, TONE_URI_SCHEME);
 		playback->state = STASIS_PLAYBACK_STATE_PLAYING;
 	}
 
@@ -327,8 +331,6 @@ static void play_on_channel(struct stasis_app_playback *playback,
 		}
 
 		if (ast_begins_with(playback->media, SOUND_URI_SCHEME)) {
-			playback->controllable = 1;
-
 			/* Play sound */
 			res = ast_control_streamfile_lang(chan, playback->media + strlen(SOUND_URI_SCHEME),
 					fwd, rev, stop, pause, restart, playback->skipms, playback->language,
@@ -346,8 +348,6 @@ static void play_on_channel(struct stasis_app_playback *playback,
 					relname, ast_channel_name(chan));
 				continue;
 			}
-
-			playback->controllable = 1;
 
 			res = ast_control_streamfile_lang(chan,
 				stasis_app_stored_recording_get_file(recording), fwd, rev, stop, pause,
@@ -369,7 +369,6 @@ static void play_on_channel(struct stasis_app_playback *playback,
 			res = ast_say_character_str(chan, playback->media + strlen(CHARACTERS_URI_SCHEME),
 				stop, playback->language, AST_SAY_CASE_NONE);
 		} else if (ast_begins_with(playback->media, TONE_URI_SCHEME)) {
-			playback->controllable = 1;
 			res = ast_control_tone(chan, playback->media + strlen(TONE_URI_SCHEME));
 		} else {
 			/* Play URL */
