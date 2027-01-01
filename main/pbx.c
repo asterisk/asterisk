@@ -2634,20 +2634,11 @@ static int pbx_extension_helper(struct ast_channel *c, struct ast_context *con,
 	}
 }
 
-/*! \brief Find hint for given extension in context */
+/*! \brief Find hint for given extension in context. Contexts must be locked. */
 static struct ast_exten *ast_hint_extension_nolock(struct ast_channel *c, const char *context, const char *exten)
 {
 	struct pbx_find_info q = { .stacklen = 0 }; /* the rest is set in pbx_find_context */
 	return pbx_find_extension(c, NULL, &q, context, exten, PRIORITY_HINT, NULL, "", E_MATCH);
-}
-
-static struct ast_exten *ast_hint_extension(struct ast_channel *c, const char *context, const char *exten)
-{
-	struct ast_exten *e;
-	ast_rdlock_contexts();
-	e = ast_hint_extension_nolock(c, context, exten);
-	ast_unlock_contexts();
-	return e;
 }
 
 static int ast_remove_hint(struct ast_exten *e)
@@ -2696,8 +2687,10 @@ static int ast_change_hint(struct ast_exten *oe, struct ast_exten *ne)
 /*! \brief Get hint for channel */
 int ast_get_hint(char *hint, int hintsize, char *name, int namesize, struct ast_channel *c, const char *context, const char *exten)
 {
-	struct ast_exten *e = ast_hint_extension(c, context, exten);
+	struct ast_exten *e;
 
+	ast_rdlock_contexts();
+	e = ast_hint_extension_nolock(c, context, exten);
 	if (e) {
 		if (hint)
 			ast_copy_string(hint, ast_get_extension_app(e), hintsize);
@@ -2706,17 +2699,22 @@ int ast_get_hint(char *hint, int hintsize, char *name, int namesize, struct ast_
 			if (tmp)
 				ast_copy_string(name, tmp, namesize);
 		}
+		ast_unlock_contexts();
 		return -1;
 	}
+	ast_unlock_contexts();
 	return 0;
 }
 
 /*! \brief Get hint for channel */
 int ast_str_get_hint(struct ast_str **hint, ssize_t hintsize, struct ast_str **name, ssize_t namesize, struct ast_channel *c, const char *context, const char *exten)
 {
-	struct ast_exten *e = ast_hint_extension(c, context, exten);
+	struct ast_exten *e;
 
+	ast_rdlock_contexts();
+	e = ast_hint_extension_nolock(c, context, exten);
 	if (!e) {
+		ast_unlock_contexts();
 		return 0;
 	}
 
@@ -2729,6 +2727,7 @@ int ast_str_get_hint(struct ast_str **hint, ssize_t hintsize, struct ast_str **n
 			ast_str_set(name, namesize, "%s", tmp);
 		}
 	}
+	ast_unlock_contexts();
 	return -1;
 }
 
