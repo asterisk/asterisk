@@ -3501,6 +3501,7 @@ static int load_realtime_rules(void)
 			if (new_penalty_rule->time < pr_iter->time) {
 				AST_LIST_INSERT_BEFORE_CURRENT(new_penalty_rule, list);
 				inserted = 1;
+				break;
 			}
 		}
 		AST_LIST_TRAVERSE_SAFE_END;
