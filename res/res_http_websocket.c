@@ -35,6 +35,7 @@
 #include "asterisk/strings.h"
 #include "asterisk/file.h"
 #include "asterisk/sched.h"
+#include "asterisk/test.h"
 #include "asterisk/unaligned.h"
 #include "asterisk/uri.h"
 #include "asterisk/uuid.h"
@@ -78,6 +79,15 @@
  * */
 #define MAX_WS_HDR_SZ 14
 #define MIN_WS_HDR_SZ 2
+
+/*! \brief Maximum wait for input between read attempts, in milliseconds. */
+#define WS_READ_WAIT_MS 1000
+
+/*! \brief Fail on the Nth EAGAIN in a single ws_safe_read() call. */
+#define WS_READ_RETRY_LIMIT 10
+
+/*! \brief Maximum elapsed time between the first and last successful reads of a frame. */
+#define WS_FRAME_READ_TIMEOUT_MS (WS_READ_WAIT_MS * WS_READ_RETRY_LIMIT)
 
 /*! \brief WS_PING_PAYLOAD
  * It's possible that a user of this API could be sending their own PINGs
@@ -738,12 +748,13 @@ const char * AST_OPTIONAL_API_NAME(ast_websocket_session_id)(struct ast_websocke
  * Note during the header parsing stage we try to read in small chunks just what we need, this
  * is buffered data anyways, no expensive syscall required most of the time ...
  */
-static inline int ws_safe_read(struct ast_websocket *session, char *buf, size_t len, enum ast_websocket_opcode *opcode)
+static inline int ws_safe_read(struct ast_websocket *session, char *buf, size_t len,
+	enum ast_websocket_opcode *opcode, struct timeval *frame_start)
 {
 	ssize_t rlen;
 	int xlen = len;
 	char *rbuf = buf;
-	int sanity = 10;
+	int retries_left = WS_READ_RETRY_LIMIT;
 
 	ast_assert(len > 0);
 
@@ -761,7 +772,7 @@ static inline int ws_safe_read(struct ast_websocket *session, char *buf, size_t 
 
 	for (;;) {
 		rlen = ast_iostream_read(session->stream, rbuf, xlen);
-		if (rlen != xlen) {
+		if (rlen <= 0) {
 			if (rlen == 0) {
 				ast_log(LOG_WARNING, "Web socket closed abruptly\n");
 				*opcode = AST_WEBSOCKET_OPCODE_CLOSE;
@@ -770,7 +781,7 @@ static inline int ws_safe_read(struct ast_websocket *session, char *buf, size_t 
 				return -1;
 			}
 
-			if (rlen < 0 && errno != EAGAIN) {
+			if (errno != EAGAIN) {
 				ast_log(LOG_ERROR, "Error reading from web socket: %s\n", strerror(errno));
 				*opcode = AST_WEBSOCKET_OPCODE_CLOSE;
 				session->closing = 1;
@@ -778,22 +789,32 @@ static inline int ws_safe_read(struct ast_websocket *session, char *buf, size_t 
 				return -1;
 			}
 
-			if (!--sanity) {
+			/* Only EAGAIN consumes a retry. A frame may take any number of short reads. */
+			if (!--retries_left) {
 				ast_log(LOG_WARNING, "Websocket seems unresponsive, disconnecting ...\n");
 				*opcode = AST_WEBSOCKET_OPCODE_CLOSE;
 				session->closing = 1;
 				ao2_unlock(session);
 				return -1;
 			}
-		}
-		if (rlen > 0) {
+		} else {
+			if (ast_tvzero(*frame_start)) {
+				*frame_start = ast_tvnow();
+			} else if (!ast_remaining_ms(*frame_start, WS_FRAME_READ_TIMEOUT_MS)) {
+				ast_log(LOG_WARNING, "Timed out reading WebSocket frame\n");
+				*opcode = AST_WEBSOCKET_OPCODE_CLOSE;
+				session->closing = 1;
+				ao2_unlock(session);
+				errno = ETIMEDOUT;
+				return -1;
+			}
 			xlen = xlen - rlen;
 			rbuf = rbuf + rlen;
 			if (!xlen) {
 				break;
 			}
 		}
-		if (ast_iostream_wait_for_input(session->stream, 1000) < 0) {
+		if (ast_iostream_wait_for_input(session->stream, WS_READ_WAIT_MS) < 0) {
 			ast_log(LOG_ERROR, "ast_iostream_wait_for_input returned err: %s\n", strerror(errno));
 			*opcode = AST_WEBSOCKET_OPCODE_CLOSE;
 			session->closing = 1;
@@ -808,6 +829,7 @@ static inline int ws_safe_read(struct ast_websocket *session, char *buf, size_t 
 
 int AST_OPTIONAL_API_NAME(ast_websocket_read)(struct ast_websocket *session, char **payload, uint64_t *payload_len, enum ast_websocket_opcode *opcode, int *fragmented)
 {
+	struct timeval frame_start = { 0, };
 	int fin = 0;
 	int mask_present = 0;
 	char *mask = NULL, *new_payload = NULL;
@@ -818,7 +840,7 @@ int AST_OPTIONAL_API_NAME(ast_websocket_read)(struct ast_websocket *session, cha
 	*payload_len = 0;
 	*fragmented = 0;
 
-	if (ws_safe_read(session, &session->buf[0], MIN_WS_HDR_SZ, opcode)) {
+	if (ws_safe_read(session, &session->buf[0], MIN_WS_HDR_SZ, opcode, &frame_start)) {
 		SCOPE_EXIT_RTN_VALUE(-1, "%s: Initial ws_safe_read failed\n", WS_SESSION_REMOTE(session));
 	}
 	frame_size += MIN_WS_HDR_SZ;
@@ -836,7 +858,7 @@ int AST_OPTIONAL_API_NAME(ast_websocket_read)(struct ast_websocket *session, cha
 		options_len += (*payload_len == 126) ? 2 : (*payload_len == 127) ? 8 : 0;
 		if (options_len) {
 			/* read the rest of the header options */
-			if (ws_safe_read(session, &session->buf[frame_size], options_len, opcode)) {
+			if (ws_safe_read(session, &session->buf[frame_size], options_len, opcode, &frame_start)) {
 				SCOPE_EXIT_RTN_VALUE(-1, "%s: ws_safe_read of options failed\n", WS_SESSION_REMOTE(session));
 			}
 			frame_size += options_len;
@@ -866,7 +888,7 @@ int AST_OPTIONAL_API_NAME(ast_websocket_read)(struct ast_websocket *session, cha
 		}
 
 		if (*payload_len) {
-			if (ws_safe_read(session, *payload, *payload_len, opcode)) {
+			if (ws_safe_read(session, *payload, *payload_len, opcode, &frame_start)) {
 				SCOPE_EXIT_RTN_VALUE(-1, "%s: ws_safe_read of payload failed\n", WS_SESSION_REMOTE(session));
 			}
 		}
@@ -2209,8 +2231,65 @@ const char *AST_OPTIONAL_API_NAME(ast_websocket_status_to_str)
 	return "Unknown";
 }
 
+#ifdef TEST_FRAMEWORK
+AST_TEST_DEFINE(websocket_partial_reads)
+{
+	const char data[] = "Hello world";
+	const unsigned char header[] = { 0x80 | AST_WEBSOCKET_OPCODE_BINARY, sizeof(data) - 1 };
+	struct ast_websocket *session;
+	enum ast_test_result_state res = AST_TEST_PASS;
+	enum ast_websocket_opcode opcode;
+	char *payload;
+	uint64_t payload_len;
+	int fragmented;
+	int fds[2];
+	size_t i;
+
+	switch (cmd) {
+	case TEST_INIT:
+		info->name = __func__;
+		info->category = "/res/websocket/";
+		info->summary = "Read a WebSocket frame in more than ten reads";
+		info->description = "Verify that short reads making progress do not exhaust the retry limit.";
+		return AST_TEST_NOT_RUN;
+	case TEST_EXECUTE:
+		break;
+	}
+
+	/* Datagram boundaries force one read per payload byte without relying on TCP timing. */
+	ast_test_validate(test, !socketpair(AF_UNIX, SOCK_DGRAM, 0, fds));
+	session = ao2_alloc(sizeof(*session), session_destroy_fn);
+	ast_test_validate_cleanup(test, session != NULL, res, cleanup);
+	session->stream = ast_iostream_from_fd(&fds[0]);
+	ast_test_validate_cleanup(test, session->stream != NULL, res, cleanup);
+	ast_websocket_set_nonblock(session);
+	ast_test_validate_cleanup(test, !ast_fd_set_flags(fds[1], O_NONBLOCK), res, cleanup);
+
+	ast_test_validate_cleanup(test, write(fds[1], header, sizeof(header)) == sizeof(header), res, cleanup);
+	for (i = 0; i < sizeof(data) - 1; ++i) {
+		ast_test_validate_cleanup(test, write(fds[1], &data[i], 1) == 1, res, cleanup);
+	}
+
+	ast_test_validate_cleanup(test, !ast_websocket_read(session, &payload, &payload_len,
+		&opcode, &fragmented), res, cleanup);
+	ast_test_validate_cleanup(test, opcode == AST_WEBSOCKET_OPCODE_BINARY && !fragmented, res, cleanup);
+	ast_test_validate_cleanup(test, payload_len == sizeof(data) - 1, res, cleanup);
+	ast_test_validate_cleanup(test, !memcmp(payload, data, payload_len), res, cleanup);
+
+cleanup:
+	ao2_cleanup(session);
+	if (fds[0] != -1) {
+		close(fds[0]);
+	}
+	close(fds[1]);
+	return res;
+}
+#endif
+
 static int unload_module(void)
 {
+	AST_TEST_UNREGISTER(websocket_partial_reads);
+
 	if (ping_scheduler) {
 		ast_sched_context_destroy(ping_scheduler);
 		ping_scheduler = NULL;
@@ -2243,6 +2322,8 @@ static int load_module(void)
 		unload_module();
 		return AST_MODULE_LOAD_DECLINE;
 	}
+
+	AST_TEST_REGISTER(websocket_partial_reads);
 
 	return 0;
 }
