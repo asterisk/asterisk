@@ -214,6 +214,19 @@ extern pid_t ast_mainpid;
 extern char record_cache_dir[AST_CACHE_DIR_LEN];
 
 extern int ast_option_rtpusedynamic;
+/*! \brief Formats available for automatically generated channel unique ids */
+enum ast_uniqueid_format {
+	/*! {system-}seconds.counter (historical default) */
+	AST_UNIQUEID_FORMAT_SECONDS = 0,
+	/*! {system-}milliseconds.counter */
+	AST_UNIQUEID_FORMAT_MS_EPOCH,
+	/*! {system-}seconds.MMMcounter (MMM is zero padded milliseconds) */
+	AST_UNIQUEID_FORMAT_MS_COMPACT,
+	/*! {system-}seconds.MMM.counter (MMM is zero padded milliseconds) */
+	AST_UNIQUEID_FORMAT_MS_DOTTED,
+};
+
+extern enum ast_uniqueid_format ast_option_uniqueid_format;
 extern unsigned int ast_option_rtpptdynamic;
 
 extern int ast_option_disable_remote_console_shell;

@@ -87,6 +87,7 @@ unsigned int option_dtmfminduration = AST_MIN_DTMF_DURATION;
 long option_minmemfree;
 #endif
 int ast_option_rtpusedynamic = 1;
+enum ast_uniqueid_format ast_option_uniqueid_format = AST_UNIQUEID_FORMAT_SECONDS;
 unsigned int ast_option_rtpptdynamic = 35;
 int ast_option_disable_remote_console_shell = 0;
 /*! @} */
@@ -378,6 +379,19 @@ void load_asterisk_conf(void)
 			}
 		} else if (!strcasecmp(v->name, "rtp_use_dynamic")) {
 			ast_option_rtpusedynamic = ast_true(v->value);
+		} else if (!strcasecmp(v->name, "uniqueid_format")) {
+			if (!strcasecmp(v->value, "seconds")) {
+				ast_option_uniqueid_format = AST_UNIQUEID_FORMAT_SECONDS;
+			} else if (!strcasecmp(v->value, "ms_epoch")) {
+				ast_option_uniqueid_format = AST_UNIQUEID_FORMAT_MS_EPOCH;
+			} else if (!strcasecmp(v->value, "ms_compact")) {
+				ast_option_uniqueid_format = AST_UNIQUEID_FORMAT_MS_COMPACT;
+			} else if (!strcasecmp(v->value, "ms_dotted")) {
+				ast_option_uniqueid_format = AST_UNIQUEID_FORMAT_MS_DOTTED;
+			} else {
+				ast_log(LOG_WARNING, "Unknown uniqueid_format '%s', using 'seconds'.\n", v->value);
+				ast_option_uniqueid_format = AST_UNIQUEID_FORMAT_SECONDS;
+			}
 		/* http://www.iana.org/assignments/rtp-parameters
 		 * RTP dynamic payload types start at 96 normally; extend down to 0 */
 		} else if (!strcasecmp(v->name, "rtp_pt_dynamic")) {

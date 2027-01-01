@@ -42,6 +42,7 @@
 #include "asterisk/channel_internal.h"
 #include "asterisk/endpoints.h"
 #include "asterisk/indications.h"
+#include "asterisk/options.h"
 #include "asterisk/stasis_channels.h"
 #include "asterisk/stasis_endpoints.h"
 #include "asterisk/stringfields.h"
@@ -1243,6 +1244,7 @@ struct ast_channel *__ast_channel_internal_alloc_with_initializers(void (*destru
 	const struct ast_channel *requestor, const struct ast_channel_initializers *initializers, const char *file, int line, const char *function)
 {
 	struct ast_channel *tmp;
+	struct timeval now;
 
 	tmp = __ao2_alloc(sizeof(*tmp), destructor,
 		AO2_ALLOC_OPT_LOCK_MUTEX, "", file, line, function);
@@ -1276,21 +1278,46 @@ struct ast_channel *__ast_channel_internal_alloc_with_initializers(void (*destru
 	}
 
 	/* set the creation time in the uniqueid */
-	tmp->uniqueid.creation_time = time(NULL);
+	now = ast_tvnow();
+	tmp->uniqueid.creation_time = now.tv_sec;
 	tmp->uniqueid.creation_unique = ast_atomic_fetchadd_int(&uniqueint, 1);
 
-	/* use provided id or default to historical {system-}time.# format */
+	/*
+	 * use provided id or default to the {system-}time.# format, where the
+	 * time portion depends on the uniqueid_format option in asterisk.conf
+	 */
 	if (assignedids && !ast_strlen_zero(assignedids->uniqueid)) {
 		ast_copy_string(tmp->uniqueid.unique_id, assignedids->uniqueid, sizeof(tmp->uniqueid.unique_id));
-	} else if (ast_strlen_zero(ast_config_AST_SYSTEM_NAME)) {
-		snprintf(tmp->uniqueid.unique_id, sizeof(tmp->uniqueid.unique_id), "%li.%d",
-			(long)(tmp->uniqueid.creation_time),
-			tmp->uniqueid.creation_unique);
 	} else {
-		snprintf(tmp->uniqueid.unique_id, sizeof(tmp->uniqueid.unique_id), "%s-%li.%d",
-			ast_config_AST_SYSTEM_NAME,
-			(long)(tmp->uniqueid.creation_time),
-			tmp->uniqueid.creation_unique);
+		char generated[64];
+		int ms = (int) (now.tv_usec / 1000);
+
+		switch (ast_option_uniqueid_format) {
+		case AST_UNIQUEID_FORMAT_MS_EPOCH:
+			snprintf(generated, sizeof(generated), "%li%03d.%d",
+				(long) now.tv_sec, ms, tmp->uniqueid.creation_unique);
+			break;
+		case AST_UNIQUEID_FORMAT_MS_COMPACT:
+			snprintf(generated, sizeof(generated), "%li.%03d%d",
+				(long) now.tv_sec, ms, tmp->uniqueid.creation_unique);
+			break;
+		case AST_UNIQUEID_FORMAT_MS_DOTTED:
+			snprintf(generated, sizeof(generated), "%li.%03d.%d",
+				(long) now.tv_sec, ms, tmp->uniqueid.creation_unique);
+			break;
+		case AST_UNIQUEID_FORMAT_SECONDS:
+		default:
+			snprintf(generated, sizeof(generated), "%li.%d",
+				(long) now.tv_sec, tmp->uniqueid.creation_unique);
+			break;
+		}
+
+		if (ast_strlen_zero(ast_config_AST_SYSTEM_NAME)) {
+			ast_copy_string(tmp->uniqueid.unique_id, generated, sizeof(tmp->uniqueid.unique_id));
+		} else {
+			snprintf(tmp->uniqueid.unique_id, sizeof(tmp->uniqueid.unique_id), "%s-%s",
+				ast_config_AST_SYSTEM_NAME, generated);
+		}
 	}
 
 	/* copy linked id from parent channel if known */
