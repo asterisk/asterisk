@@ -18525,9 +18525,13 @@ static int __unload_module(void)
 
 static int unload_module(void)
 {
+	int res;
 #if defined(HAVE_PRI) || defined(HAVE_SS7)
 	int y;
 #endif	/* defined(HAVE_PRI) || defined(HAVE_SS7) */
+	/* __unload_module calls dahdi_unlink_pri_pvt / dahdi_unlink_ss7_pvt, during which we lock
+	 * the channel's associated PRI/SS7 span, so we destroy span locks only at the very end: */
+	res = __unload_module();
 #ifdef HAVE_PRI
 	for (y = 0; y < NUM_SPANS; y++)
 		ast_mutex_destroy(&pris[y].pri.lock);
@@ -18536,7 +18540,7 @@ static int unload_module(void)
 	for (y = 0; y < NUM_SPANS; y++)
 		ast_mutex_destroy(&linksets[y].ss7.lock);
 #endif	/* defined(HAVE_SS7) */
-	return __unload_module();
+	return res;
 }
 
 static int build_channels(struct dahdi_chan_conf *conf, const char *value, int reload, int lineno)
