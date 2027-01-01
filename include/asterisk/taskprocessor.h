@@ -354,6 +354,72 @@ long ast_taskprocessor_size(struct ast_taskprocessor *tps);
 unsigned int ast_taskprocessor_is_executing(const struct ast_taskprocessor *tps);
 
 /*!
+ * \brief Read what a taskprocessor is doing, as one consistent snapshot
+ *
+ * The values are read together with the taskprocessor locked. Comparing the
+ * processed count and executing state of two snapshots tells whether the
+ * taskprocessor has been executing the same task in between.
+ *
+ * \note The processed count is the counter that "core show taskprocessors"
+ * reports, so it starts over if the statistics of the taskprocessor are reset.
+ *
+ * \param tps taskprocessor
+ * \param[out] processed The number of tasks it has finished executing
+ * \param[out] executing Non-zero if it is executing a task
+ * \param[out] queued The number of tasks waiting in its queue
+ */
+void ast_taskprocessor_get_activity(struct ast_taskprocessor *tps, unsigned long *processed,
+	unsigned int *executing, long *queued);
+
+/*!
+ * \brief Callback used to choose which queued tasks to move
+ *
+ * \note This is invoked with the taskprocessor locked, it must not block
+ * or call into the taskprocessor.
+ *
+ * \param task_exe The task callback
+ * \param datap The data of the task
+ * \param arg The argument given to ast_taskprocessor_move_tasks()
+ * \retval 0 leave the task where it is
+ * \retval non-zero move the task
+ */
+typedef int (*ast_taskprocessor_move_filter)(int (*task_exe)(void *datap), void *datap, void *arg);
+
+/*!
+ * \brief Move tasks waiting in the queue of a taskprocessor to another taskprocessor
+ *
+ * Tasks are taken from the front of the queue of \c src, in order, and pushed
+ * to \c dst as if they had been pushed there in the first place. A task that
+ * \c src is executing is not affected. Tasks pushed with
+ * ast_taskprocessor_push_local() and tasks internal to the taskprocessor are
+ * never moved.
+ *
+ * This is for taskprocessors whose tasks may execute on any of them, such as
+ * the ones of a taskpool, when one of them is held up by the task it is
+ * executing.
+ *
+ * A task is only taken together with a wakeup of the thread of \c src that
+ * has not been used yet, so a thread that is about to execute a task, or a
+ * task whose pusher has yet to wake the thread, always finds one. This means
+ * fewer tasks than asked for may be moved.
+ *
+ * \note Only a taskprocessor with the default listener can have tasks moved
+ * from it, for any other this moves nothing.
+ *
+ * \note The emptied callback of the listener of \c src is not invoked if this
+ * leaves its queue empty.
+ *
+ * \param src The taskprocessor to take queued tasks from
+ * \param dst The taskprocessor to push them to
+ * \param filter Optional callback to choose which tasks to move, NULL for all
+ * \param arg Argument passed to the filter callback
+ * \param max The maximum number of tasks to move, 0 for no limit
+ * \return The number of tasks moved
+ */
+long ast_taskprocessor_move_tasks(struct ast_taskprocessor *src, struct ast_taskprocessor *dst,
+	ast_taskprocessor_move_filter filter, void *arg, long max);
+
+/*!
  * \brief Return the listener associated with the taskprocessor
  */
 struct ast_taskprocessor_listener *ast_taskprocessor_listener(struct ast_taskprocessor *tps);

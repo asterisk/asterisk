@@ -36,6 +36,12 @@ struct taskpool_taskprocessor {
 	struct ast_taskprocessor *taskprocessor;
 	/*! The last time a task was pushed to this taskprocessor */
 	struct timeval last_pushed;
+	/*! The number of tasks it had processed at the last stall check */
+	unsigned long last_processed;
+	/*! It was executing a task at the last stall check */
+	unsigned int was_executing:1;
+	/*! It has been executing the same task across stall checks */
+	unsigned int stalled:1;
 };
 
 /*!
@@ -70,6 +76,8 @@ struct ast_taskpool {
 	struct ast_taskpool_options options;
 	/*! Dynamic pool shrinking scheduled item */
 	int shrink_sched_id;
+	/*! Stalled taskprocessor check scheduled item */
+	int stall_sched_id;
 	/*! The taskprocessor selector to use */
 	taskpool_selector selector;
 	/*! The name of the taskpool */
@@ -78,6 +86,22 @@ struct ast_taskpool {
 
 /*! \brief The threshold for a taskprocessor at which we consider the pool needing to grow (50% of high water threshold) */
 #define TASKPOOL_GROW_THRESHOLD (AST_TASKPROCESSOR_HIGH_WATER_LEVEL * 5) / 10
+
+/*!
+ * \brief How often, in milliseconds, a taskpool is checked for stalled taskprocessors
+ *
+ * A taskprocessor is stalled once it has been executing the same task across
+ * two checks, so between one and two times this interval.
+ */
+#define TASKPOOL_STALL_CHECK_INTERVAL 100
+
+/*!
+ * \brief The most queued tasks moved away from stalled taskprocessors in one check
+ *
+ * Moving is done with the pool locked, this keeps a large backlog from holding up
+ * pushes for long. Whatever is left is moved by the next checks.
+ */
+#define TASKPOOL_STALL_MOVE_BUDGET 256
 
 /*!
  * \internal
@@ -93,8 +117,10 @@ static long taskpool_taskprocessor_load(struct taskpool_taskprocessor *tp)
 		+ ast_taskprocessor_is_executing(tp->taskprocessor);
 }
 
-/*! \brief Scheduler used for dynamic pool shrinking */
+/*! \brief Scheduler used for dynamic pool shrinking and stalled taskprocessor checks */
 static struct ast_sched_context *sched;
+
+static int taskpool_stall_check(const void *data);
 
 /*! \brief Thread storage for the current taskpool */
 AST_THREADSTORAGE_RAW(current_taskpool_pool);
@@ -232,26 +258,40 @@ static void taskpool_taskprocessors_cleanup(struct taskpool_taskprocessors *task
  * \internal
  * \brief Determine if a taskpool taskprocessor is idle
  *
- * Nothing must have been pushed to it within the timeout, and it must have no
- * queued or executing task. A task can run for longer than the timeout, and
- * destroying the taskprocessor joins its thread.
+ * Nothing may have been pushed to it within the timeout, and it must neither be
+ * executing a task nor have any queued. Not having been pushed to alone is not
+ * enough, as one that is stalled in a task is passed over by the selectors and
+ * so not pushed to either. Removing such a taskprocessor would wait for that
+ * task to finish.
  *
- * The taskprocessor lock is held so the queue size and the executing state are
- * consistent, a task is dequeued and marked as executing under it.
+ * \note The pool must be locked.
  */
-static int taskpool_taskprocessor_is_idle(struct taskpool_taskprocessor *tp, long timeout)
+static int taskpool_taskprocessor_is_idle(struct taskpool_taskprocessor *tp, int timeout)
 {
-	long load;
+	unsigned long processed;
+	unsigned int executing;
+	long queued;
 
 	if (ast_tvdiff_ms(ast_tvnow(), tp->last_pushed) <= timeout) {
 		return 0;
 	}
 
-	ao2_lock(tp->taskprocessor);
-	load = taskpool_taskprocessor_load(tp);
-	ao2_unlock(tp->taskprocessor);
+	/* The pool holds the only reference to a taskpool taskprocessor, except while a
+	 * push holds one: it is taken with the pool locked when the taskprocessor is
+	 * selected, and released once the task has been queued on it, without the pool
+	 * locked. So another reference means a push may have selected it, however long
+	 * ago, and not queued its task yet, which would then go to a taskprocessor being
+	 * stopped. With the pool locked no new push can select it meanwhile, and a push
+	 * that has released its reference has already queued its task, which the
+	 * snapshot below then sees.
+	 */
+	if (ao2_ref(tp, 0) != 1) {
+		return 0;
+	}
 
-	return !load;
+	ast_taskprocessor_get_activity(tp->taskprocessor, &processed, &executing, &queued);
+
+	return !executing && !queued;
 }
 
 /*! \internal
@@ -260,7 +300,10 @@ static int taskpool_taskprocessor_is_idle(struct taskpool_taskprocessor *tp, lon
 static int taskpool_dynamic_pool_shrink(const void *data)
 {
 	struct ast_taskpool *pool = (struct ast_taskpool *)data;
-	int num_removed;
+	struct taskpool_taskprocessors *dynamic = &pool->dynamic_taskprocessors;
+	AST_VECTOR(, struct taskpool_taskprocessor *) retired;
+	int num_removed = 0;
+	int i;
 
 	ao2_lock(pool);
 
@@ -271,17 +314,37 @@ static int taskpool_dynamic_pool_shrink(const void *data)
 		return 0;
 	}
 
+	AST_VECTOR_INIT(&retired, 0);
+
 	/* Go through the dynamic taskprocessors and find any which have been idle long enough and remove them */
-	num_removed = AST_VECTOR_REMOVE_ALL_CMP_UNORDERED(&pool->dynamic_taskprocessors.taskprocessors, pool->options.idle_timeout * 1000,
-		taskpool_taskprocessor_is_idle, ao2_cleanup);
+	for (i = AST_VECTOR_SIZE(&dynamic->taskprocessors) - 1; i >= 0; i--) {
+		struct taskpool_taskprocessor *tp = AST_VECTOR_GET(&dynamic->taskprocessors, i);
+
+		if (!taskpool_taskprocessor_is_idle(tp, pool->options.idle_timeout * 1000)) {
+			continue;
+		}
+
+		/* Stopping its thread waits for that thread, which is not done with the
+		 * pool locked. If it can't be put aside it stays in the pool for now.
+		 */
+		if (AST_VECTOR_APPEND(&retired, tp)) {
+			break;
+		}
+		AST_VECTOR_REMOVE_UNORDERED(&dynamic->taskprocessors, i);
+		num_removed++;
+	}
+
 	if (num_removed) {
 		/* If we've removed any taskprocessors the taskprocessor_num may no longer be valid, so update it */
-		if (pool->dynamic_taskprocessors.taskprocessor_num >= AST_VECTOR_SIZE(&pool->dynamic_taskprocessors.taskprocessors)) {
-			pool->dynamic_taskprocessors.taskprocessor_num = 0;
+		if (dynamic->taskprocessor_num >= AST_VECTOR_SIZE(&dynamic->taskprocessors)) {
+			dynamic->taskprocessor_num = 0;
 		}
 	}
 
 	ao2_unlock(pool);
+
+	AST_VECTOR_CALLBACK_VOID(&retired, ao2_cleanup);
+	AST_VECTOR_FREE(&retired);
 
 	/* It is possible for the pool to have been shut down between unlocking and returning, this is
 	 * inherently a race condition we can't eliminate so we will catch it on the next iteration.
@@ -296,19 +359,48 @@ static int taskpool_dynamic_pool_shrink(const void *data)
  static void taskpool_sequential_selector(struct ast_taskpool *pool, struct taskpool_taskprocessors *taskprocessors,
 	struct taskpool_taskprocessor **taskprocessor, unsigned int *growth_threshold_reached)
 {
-	unsigned int taskprocessor_num = taskprocessors->taskprocessor_num;
+	struct taskpool_taskprocessor *next = NULL;
+	unsigned int i;
 
 	if (!AST_VECTOR_SIZE(&taskprocessors->taskprocessors)) {
 		*growth_threshold_reached = 1;
 		return;
 	}
 
-	taskprocessors->taskprocessor_num++;
-	if (taskprocessors->taskprocessor_num == AST_VECTOR_SIZE(&taskprocessors->taskprocessors)) {
-		taskprocessors->taskprocessor_num = 0;
+	/* Take the next taskprocessor in sequence, passing over stalled ones */
+	for (i = 0; i < AST_VECTOR_SIZE(&taskprocessors->taskprocessors); i++) {
+		unsigned int taskprocessor_num = taskprocessors->taskprocessor_num;
+		struct taskpool_taskprocessor *tp;
+
+		taskprocessors->taskprocessor_num++;
+		if (taskprocessors->taskprocessor_num == AST_VECTOR_SIZE(&taskprocessors->taskprocessors)) {
+			taskprocessors->taskprocessor_num = 0;
+		}
+
+		tp = AST_VECTOR_GET(&taskprocessors->taskprocessors, taskprocessor_num);
+		if (!next) {
+			/* Used if every taskprocessor turns out to be stalled */
+			next = tp;
+		}
+		if (!tp->stalled) {
+			next = tp;
+			break;
+		}
 	}
 
-	*taskprocessor = AST_VECTOR_GET(&taskprocessors->taskprocessors, taskprocessor_num);
+	if (next->stalled) {
+		/* All of the taskprocessors are stalled, so nothing here is going to
+		 * execute the task for now. This calls for growth just like having
+		 * none, and one of them is only used if there is nothing else.
+		 */
+		*growth_threshold_reached = 1;
+		if (!*taskprocessor) {
+			*taskprocessor = next;
+		}
+		return;
+	}
+
+	*taskprocessor = next;
 
 	/* Check to see if this has reached the growth threshold */
 	*growth_threshold_reached = (taskpool_taskprocessor_load(*taskprocessor) >= pool->options.growth_threshold) ? 1 : 0;
@@ -322,7 +414,9 @@ static void taskpool_least_full_selector(struct ast_taskpool *pool, struct taskp
 	struct taskpool_taskprocessor **taskprocessor, unsigned int *growth_threshold_reached)
 {
 	struct taskpool_taskprocessor *least_full = NULL;
+	struct taskpool_taskprocessor *least_full_stalled = NULL;
 	long least_full_load = 0;
+	long least_full_stalled_load = 0;
 	unsigned int i;
 
 	if (!AST_VECTOR_SIZE(&taskprocessors->taskprocessors)) {
@@ -337,10 +431,23 @@ static void taskpool_least_full_selector(struct ast_taskpool *pool, struct taskp
 		struct taskpool_taskprocessor *tp = AST_VECTOR_GET(&taskprocessors->taskprocessors, i);
 		long load = taskpool_taskprocessor_load(tp);
 
-		/* If this taskprocessor has nothing queued and nothing in flight, it is the best choice */
+		/* If this taskprocessor has nothing queued and nothing in flight, it is the best choice.
+		 * A stalled one is always executing a task, so this never picks one.
+		 */
 		if (!load) {
 			*taskprocessor = tp;
 			return;
+		}
+
+		/* A stalled taskprocessor is only used if there is nothing else, as
+		 * the task would have to wait for the one it is stuck in.
+		 */
+		if (tp->stalled) {
+			if (!least_full_stalled || load < least_full_stalled_load) {
+				least_full_stalled = tp;
+				least_full_stalled_load = load;
+			}
+			continue;
 		}
 
 		/* If any of the taskprocessors have reached the growth threshold then we should grow the pool */
@@ -353,6 +460,18 @@ static void taskpool_least_full_selector(struct ast_taskpool *pool, struct taskp
 			least_full = tp;
 			least_full_load = load;
 		}
+	}
+
+	if (!least_full) {
+		/* All of the taskprocessors are stalled, so nothing here is going to
+		 * execute the task for now. This calls for growth just like having
+		 * none, and one of them is only used if there is nothing else.
+		 */
+		*growth_threshold_reached = 1;
+		if (!*taskprocessor) {
+			*taskprocessor = least_full_stalled;
+		}
+		return;
 	}
 
 	*taskprocessor = least_full;
@@ -376,6 +495,7 @@ struct ast_taskpool *ast_taskpool_create(const char *name,
 	strcpy(pool->name, name); /* Safe */
 	memcpy(&pool->options, options, sizeof(pool->options));
 	pool->shrink_sched_id = -1;
+	pool->stall_sched_id = -1;
 
 	/* Verify the passed-in options are valid, and adjust if needed */
 	if (options->initial_size < options->minimum_size) {
@@ -482,6 +602,15 @@ struct ast_taskpool *ast_taskpool_create(const char *name,
 		}
 	}
 
+	/* Kick off the scheduled check for taskprocessors which are stalled in a task */
+	pool->stall_sched_id = ast_sched_add(sched, TASKPOOL_STALL_CHECK_INTERVAL, taskpool_stall_check, ao2_bump(pool));
+	if (pool->stall_sched_id < 0) {
+		ao2_ref(pool, -1);
+		/* The second reference to pool is passed to ast_taskpool_shutdown */
+		ast_taskpool_shutdown(pool);
+		return NULL;
+	}
+
 	return pool;
 }
 
@@ -556,6 +685,162 @@ static void taskpool_dynamic_pool_grow(struct ast_taskpool *pool, struct taskpoo
 	}
 }
 
+/*!
+ * \internal
+ * \brief Select the taskprocessor to push a task to, growing the pool if needed
+ *
+ * \note The pool must be locked.
+ *
+ * \return The taskprocessor, without a reference of its own
+ * \retval NULL if the pool has no taskprocessors
+ */
+static struct taskpool_taskprocessor *taskpool_select(struct ast_taskpool *pool)
+{
+	struct taskpool_taskprocessor *taskprocessor = NULL;
+	unsigned int growth_threshold_reached = 0;
+
+	/* A selector doesn't set taskprocessor to NULL, it will only change the value if a better
+	 * taskprocessor is found. This means that even if the selector for a dynamic taskprocessor
+	 * fails for some reason, it will still fall back to the initially found static one if
+	 * it is present.
+	 */
+	pool->selector(pool, &pool->static_taskprocessors, &taskprocessor, &growth_threshold_reached);
+	if (pool->options.auto_increment && growth_threshold_reached) {
+		/* If we need to grow then try dynamic taskprocessors */
+		pool->selector(pool, &pool->dynamic_taskprocessors, &taskprocessor, &growth_threshold_reached);
+		if (growth_threshold_reached) {
+			/* If we STILL need to grow then grow the dynamic taskprocessor pool if allowed */
+			taskpool_dynamic_pool_grow(pool, &taskprocessor);
+		}
+
+		/* If a dynamic taskprocessor was used update its last push time */
+		if (taskprocessor) {
+			taskprocessor->last_pushed = ast_tvnow();
+		}
+	}
+
+	return taskprocessor;
+}
+
+/*!
+ * \internal
+ * \brief Determine if a queued task can be executed by another taskprocessor of the pool
+ */
+static int taskpool_task_is_movable(int (*task_exe)(void *data), void *data, void *arg)
+{
+	/* These set up and tear down the thread of the taskprocessor they are queued on */
+	return task_exe != taskpool_taskprocessor_start && task_exe != taskpool_taskprocessor_stop;
+}
+
+/*!
+ * \internal
+ * \brief Update the stalled state of the taskprocessors
+ *
+ * A taskprocessor is stalled if it has been executing the same task since the
+ * previous check. This only reads state from the taskprocessors, the tasks
+ * themselves pay nothing for it.
+ */
+static void taskpool_stall_update(struct taskpool_taskprocessors *taskprocessors)
+{
+	unsigned int i;
+
+	for (i = 0; i < AST_VECTOR_SIZE(&taskprocessors->taskprocessors); i++) {
+		struct taskpool_taskprocessor *tp = AST_VECTOR_GET(&taskprocessors->taskprocessors, i);
+		unsigned long processed;
+		unsigned int executing;
+		long queued;
+
+		ast_taskprocessor_get_activity(tp->taskprocessor, &processed, &executing, &queued);
+
+		/* The count goes up each time a task returns, so if it has not moved and
+		 * a task was executing both times then it is the same task.
+		 */
+		tp->stalled = executing && tp->was_executing && processed == tp->last_processed;
+		tp->was_executing = executing;
+		tp->last_processed = processed;
+	}
+}
+
+/*!
+ * \internal
+ * \brief Move the tasks queued behind stalled taskprocessors to ones that are not
+ */
+static void taskpool_stall_requeue(struct ast_taskpool *pool, struct taskpool_taskprocessors *taskprocessors,
+	long *budget)
+{
+	unsigned int i;
+
+	for (i = 0; i < AST_VECTOR_SIZE(&taskprocessors->taskprocessors) && *budget > 0; i++) {
+		struct taskpool_taskprocessor *tp = AST_VECTOR_GET(&taskprocessors->taskprocessors, i);
+		long queued;
+		long moved = 0;
+
+		if (!tp->stalled) {
+			continue;
+		}
+
+		/* Each task gets the taskprocessor a new push would get right now, so
+		 * they are spread out and the pool grows for them if it has to.
+		 */
+		for (queued = ast_taskprocessor_size(tp->taskprocessor); queued > 0 && *budget > 0; queued--) {
+			struct taskpool_taskprocessor *target = taskpool_select(pool);
+
+			if (!target || target->stalled) {
+				/* Nothing in the pool is able to execute them sooner */
+				break;
+			}
+
+			if (!ast_taskprocessor_move_tasks(tp->taskprocessor, target->taskprocessor,
+				taskpool_task_is_movable, NULL, 1)) {
+				break;
+			}
+			moved++;
+			(*budget)--;
+		}
+
+		if (moved) {
+			ast_log(LOG_NOTICE, "Taskpool '%s': taskprocessor '%s' is held up by the task it is executing, "
+				"moved %ld queued task%s to other taskprocessors\n", pool->name,
+				ast_taskprocessor_name(tp->taskprocessor), moved, moved == 1 ? "" : "s");
+		}
+	}
+}
+
+/*!
+ * \internal
+ * \brief Scheduled check for stalled taskprocessors
+ *
+ * A task is queued on the taskprocessor chosen when it is pushed. If the task
+ * that taskprocessor is executing then takes a long time, or blocks, everything
+ * queued behind it waits even while other taskprocessors of the pool are idle.
+ * This finds such taskprocessors so that the selectors pass over them, and hands
+ * what is already queued behind them to the rest of the pool.
+ */
+static int taskpool_stall_check(const void *data)
+{
+	struct ast_taskpool *pool = (struct ast_taskpool *)data;
+
+	ao2_lock(pool);
+
+	/* If the pool is shutting down its taskprocessors are being cleaned up, so
+	 * leave them alone. This stays scheduled, ast_taskpool_shutdown always removes
+	 * it and releases its reference to the pool.
+	 */
+	if (!pool->shutting_down) {
+		long budget = TASKPOOL_STALL_MOVE_BUDGET;
+
+		taskpool_stall_update(&pool->static_taskprocessors);
+		taskpool_stall_update(&pool->dynamic_taskprocessors);
+
+		taskpool_stall_requeue(pool, &pool->static_taskprocessors, &budget);
+		taskpool_stall_requeue(pool, &pool->dynamic_taskprocessors, &budget);
+	}
+
+	ao2_unlock(pool);
+
+	return TASKPOOL_STALL_CHECK_INTERVAL;
+}
+
 #undef ast_taskpool_push
 #define ast_taskpool_push_internal(pool, task, data) \
 	__ast_taskpool_push(pool, task, data, __FILE__, __LINE__, __PRETTY_FUNCTION__)
@@ -569,28 +854,7 @@ int __ast_taskpool_push(struct ast_taskpool *pool, int (*task)(void *data), void
 	/* Select the taskprocessor in the pool to use for pushing this task */
 	ao2_lock(pool);
 	if (!pool->shutting_down) {
-		unsigned int growth_threshold_reached = 0;
-
-		/* A selector doesn't set taskprocessor to NULL, it will only change the value if a better
-		 * taskprocessor is found. This means that even if the selector for a dynamic taskprocessor
-		 * fails for some reason, it will still fall back to the initially found static one if
-		 * it is present.
-		 */
-		pool->selector(pool, &pool->static_taskprocessors, &taskprocessor, &growth_threshold_reached);
-		if (pool->options.auto_increment && growth_threshold_reached) {
-			/* If we need to grow then try dynamic taskprocessors */
-			pool->selector(pool, &pool->dynamic_taskprocessors, &taskprocessor, &growth_threshold_reached);
-			if (growth_threshold_reached) {
-				/* If we STILL need to grow then grow the dynamic taskprocessor pool if allowed */
-				taskpool_dynamic_pool_grow(pool, &taskprocessor);
-			}
-
-			/* If a dynamic taskprocessor was used update its last push time */
-			if (taskprocessor) {
-				taskprocessor->last_pushed = ast_tvnow();
-			}
-		}
-		ao2_bump(taskprocessor);
+		taskprocessor = ao2_bump(taskpool_select(pool));
 	}
 	ao2_unlock(pool);
 
@@ -722,6 +986,9 @@ void ast_taskpool_shutdown(struct ast_taskpool *pool)
 
 	/* Stop the shrink scheduled item if present */
 	AST_SCHED_DEL_UNREF(sched, pool->shrink_sched_id, ao2_ref(pool, -1));
+
+	/* Stop the stall check scheduled item if present */
+	AST_SCHED_DEL_UNREF(sched, pool->stall_sched_id, ao2_ref(pool, -1));
 
 	/* Clean up all the taskprocessors */
 	taskpool_taskprocessors_cleanup(&pool->static_taskprocessors);
