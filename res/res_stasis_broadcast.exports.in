@@ -1,0 +1,10 @@
+{
+	global:
+		LINKER_SYMBOL_PREFIXstasis_app_broadcast_channel;
+		LINKER_SYMBOL_PREFIXstasis_app_broadcast_cleanup;
+		LINKER_SYMBOL_PREFIXstasis_app_broadcast_wait;
+		LINKER_SYMBOL_PREFIXstasis_app_broadcast_winner;
+		LINKER_SYMBOL_PREFIXstasis_app_claim_channel;
+	local:
+		*;
+};
