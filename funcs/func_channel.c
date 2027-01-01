@@ -473,7 +473,7 @@ static int func_channel_read(struct ast_channel *chan, const char *function,
 			ast_channel_hold_state(chan) == AST_CONTROL_HOLD ? "1" : "0", len);
 	} else if (!strcasecmp(data, "channeltype"))
 		locked_copy_string(chan, buf,
-			ast_channel_tech(chan) ? ast_channel_tech(chan)->type : "", len);
+			(ast_channel_tech(chan) && ast_channel_tech(chan)->type) ? ast_channel_tech(chan)->type : "", len);
 	else if (!strcasecmp(data, "accountcode"))
 		locked_copy_string(chan, buf, ast_channel_accountcode(chan), len);
 	else if (!strcasecmp(data, "checkhangup")) {
