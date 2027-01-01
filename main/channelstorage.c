@@ -215,7 +215,7 @@ static void *test_storage_thread(void *data)
 	end = ast_tvnow();
 	elapsed = ast_tvdiff_us(end, start);
 	i = CHANNELSTORAGE_API(storage_instance, active_channels, 1);
-	ast_test_status_update(test, "%*s: %8ld\n", collen, "create channels", elapsed);
+	ast_test_status_update(test, "%*s: %8" PRId64 "\n", collen, "create channels", elapsed);
 	ast_test_validate_cleanup(test, i == CHANNEL_COUNT, res, done);
 
 	start = ast_tvnow();
@@ -230,7 +230,7 @@ static void *test_storage_thread(void *data)
 	}
 	end = ast_tvnow();
 	elapsed = ast_tvdiff_us(end, start);
-	ast_test_status_update(test, "%*s: %8ld\n", collen, "by name exact", elapsed);
+	ast_test_status_update(test, "%*s: %8" PRId64 "\n", collen, "by name exact", elapsed);
 
 	start = ast_tvnow();
 	for (i = 0; i < CHANNEL_COUNT; i++) {
@@ -241,7 +241,7 @@ static void *test_storage_thread(void *data)
 	}
 	end = ast_tvnow();
 	elapsed = ast_tvdiff_us(end, start);
-	ast_test_status_update(test, "%*s: %8ld\n", collen, "by uniqueid exact", elapsed);
+	ast_test_status_update(test, "%*s: %8" PRId64 "\n", collen, "by uniqueid exact", elapsed);
 
 	start = ast_tvnow();
 	for (i = 0; i < CHANNEL_COUNT; i++) {
@@ -252,7 +252,7 @@ static void *test_storage_thread(void *data)
 	}
 	end = ast_tvnow();
 	elapsed = ast_tvdiff_us(end, start);
-	ast_test_status_update(test, "%*s: %8ld\n", collen, "by uniqueid via nm", elapsed);
+	ast_test_status_update(test, "%*s: %8" PRId64 "\n", collen, "by uniqueid via nm", elapsed);
 
 	start = ast_tvnow();
 	for (i = 0; i < CHANNEL_COUNT; i++) {
@@ -263,7 +263,7 @@ static void *test_storage_thread(void *data)
 	}
 	end = ast_tvnow();
 	elapsed = ast_tvdiff_us(end, start);
-	ast_test_status_update(test, "%*s: %8ld\n", collen, "by name prefix", elapsed);
+	ast_test_status_update(test, "%*s: %8" PRId64 "\n", collen, "by name prefix", elapsed);
 
 	/* Test negative cases - prefixes that should NOT match */
 	start = ast_tvnow();
@@ -282,7 +282,7 @@ static void *test_storage_thread(void *data)
 	}
 	end = ast_tvnow();
 	elapsed = ast_tvdiff_us(end, start);
-	ast_test_status_update(test, "%*s: %8ld\n", collen, "prefix no-match", elapsed);
+	ast_test_status_update(test, "%*s: %8" PRId64 "\n", collen, "prefix no-match", elapsed);
 
 	start = ast_tvnow();
 	for (i = 0; i < CHANNEL_COUNT; i++) {
@@ -294,7 +294,7 @@ static void *test_storage_thread(void *data)
 	}
 	end = ast_tvnow();
 	elapsed = ast_tvdiff_us(end, start);
-	ast_test_status_update(test, "%*s: %8ld\n", collen, "by context/exten", elapsed);
+	ast_test_status_update(test, "%*s: %8" PRId64 "\n", collen, "by context/exten", elapsed);
 
 	i = 0;
 	start = ast_tvnow();
@@ -306,7 +306,7 @@ static void *test_storage_thread(void *data)
 	CHANNELSTORAGE_API(storage_instance, iterator_destroy, iter);
 	end = ast_tvnow();
 	elapsed = ast_tvdiff_us(end, start);
-	ast_test_status_update(test, "%*s: %8ld\n", collen, "iter all chan", elapsed);
+	ast_test_status_update(test, "%*s: %8" PRId64 "\n", collen, "iter all chan", elapsed);
 	ast_test_validate_cleanup_custom(test, i == CHANNEL_COUNT, res, done,
 		"Expected %d channels, got %d, in container: %d\n", CHANNEL_COUNT, i,
 		CHANNELSTORAGE_API(storage_instance, active_channels, 1));
@@ -326,7 +326,7 @@ static void *test_storage_thread(void *data)
 	CHANNELSTORAGE_API(storage_instance, iterator_destroy, iter);
 	end = ast_tvnow();
 	elapsed = ast_tvdiff_us(end, start);
-	ast_test_status_update(test, "%*s: %8ld\n", collen, "iter 10 partial name", elapsed);
+	ast_test_status_update(test, "%*s: %8" PRId64 "\n", collen, "iter 10 partial name", elapsed);
 	ast_test_validate_cleanup_custom(test, i == 10, res, done,
 		"Expected %d channels, got %d, in container: %d\n", 10, i,
 		CHANNELSTORAGE_API(storage_instance, active_channels, 1));
@@ -348,7 +348,7 @@ static void *test_storage_thread(void *data)
 	CHANNELSTORAGE_API(storage_instance, iterator_destroy, iter);
 	end = ast_tvnow();
 	elapsed = ast_tvdiff_us(end, start);
-	ast_test_status_update(test, "%*s: %8ld\n", collen, "iter context/exten", elapsed);
+	ast_test_status_update(test, "%*s: %8" PRId64 "\n", collen, "iter context/exten", elapsed);
 	ast_test_validate_cleanup_custom(test, i == (CHANNEL_COUNT / 100), res, done,
 		"Expected %d channels, got %d, in container: %d\n", (CHANNEL_COUNT / 100), i,
 		CHANNEL_COUNT);
@@ -366,7 +366,7 @@ done:
 	}
 	end = ast_tvnow();
 	elapsed = ast_tvdiff_us(end, start);
-	ast_test_status_update(test, "%*s: %8ld\n", collen, "del all channels", elapsed);
+	ast_test_status_update(test, "%*s: %8" PRId64 "\n", collen, "del all channels", elapsed);
 	ast_test_validate_cleanup(test, i == CHANNEL_COUNT, res, done);
 	rc = CHANNELSTORAGE_API(storage_instance, active_channels, 1);
 	ast_test_validate_cleanup_custom(test, rc == 0, res, final,

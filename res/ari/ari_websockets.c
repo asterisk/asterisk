@@ -1385,7 +1385,7 @@ void ast_ari_close_per_call_websocket(char *app_name)
 	while (session->thread > 0 && !session->stasis_end_sent) {
 		struct timeval tv_now = ast_tvnow();
 		int64_t diff = ast_tvdiff_ms(tv_now, tv_start);
-		ast_debug(3, "%s: Waiting for StasisEnd event %lu %d %ld\n",
+		ast_debug(3, "%s: Waiting for StasisEnd event %lu %d %" PRId64 "\n",
 			session->session_id, (unsigned long)session->thread,
 			session->stasis_end_sent, diff);
 		if (diff > STASIS_END_MAX_WAIT_MS) {

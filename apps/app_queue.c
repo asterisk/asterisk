@@ -4838,8 +4838,8 @@ static int is_longest_waiting_caller(struct queue_ent *caller, struct member *me
 								is_longest_waiting = 0;
 							}
 						} else if (ch->start < caller->start) {
-							ast_debug(1, "Queue %s has a call at position %i that's been waiting longer (%li vs %li)\n",
-									  q->name, ch->pos, ch->start, caller->start);
+							ast_debug(1, "Queue %s has a call at position %i that's been waiting longer (%lld vs %lld)\n",
+									  q->name, ch->pos, (long long) ch->start, (long long) caller->start);
 							is_longest_waiting = 0;
 						}
 						break;

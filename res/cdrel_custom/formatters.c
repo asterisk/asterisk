@@ -116,8 +116,8 @@ static int format_string(struct cdrel_config *config,
 
 DEFINE_FORMATTER(uint32, uint32, uint32_t, "%u")
 DEFINE_FORMATTER(int32, int32, int32_t, "%d")
-DEFINE_FORMATTER(uint64, uint64, uint64_t, "%lu")
-DEFINE_FORMATTER(int64, int64, int64_t, "%ld")
+DEFINE_FORMATTER(uint64, uint64, uint64_t, "%" PRIu64)
+DEFINE_FORMATTER(int64, int64, int64_t, "%" PRId64)
 DEFINE_FORMATTER(double, doubler, double, "%.6f")
 
 static int format_timeval(struct cdrel_config *config,
