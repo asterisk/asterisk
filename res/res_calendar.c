@@ -1946,19 +1946,19 @@ static int load_module(void)
 
 	if (load_config(0)) {
 		/* We don't have calendar support enabled */
-		return AST_MODULE_LOAD_DECLINE;
+		goto error;
 	}
-
-	ast_mutex_init(&refreshlock);
-	ast_cond_init(&refresh_condition, NULL);
-	ast_mutex_init(&reloadlock);
 
 	if (!(sched = ast_sched_context_create())) {
 		ast_log(LOG_ERROR, "Unable to create sched context\n");
 		ast_config_destroy(calendar_config);
 		calendar_config = NULL;
-		return AST_MODULE_LOAD_DECLINE;
+		goto error;
 	}
+
+	ast_mutex_init(&refreshlock);
+	ast_cond_init(&refresh_condition, NULL);
+	ast_mutex_init(&reloadlock);
 
 	if (ast_pthread_create_background(&refresh_thread, NULL, do_refresh, NULL) < 0) {
 		ast_log(LOG_ERROR, "Unable to start refresh thread--notifications disabled!\n");
@@ -1974,6 +1974,11 @@ static int load_module(void)
 	ast_devstate_prov_add("Calendar", calendarstate);
 
 	return AST_MODULE_LOAD_SUCCESS;
+
+error:
+	ao2_cleanup(calendars);
+	calendars = NULL;
+	return AST_MODULE_LOAD_DECLINE;
 }
 AST_MODULE_INFO(ASTERISK_GPL_KEY, AST_MODFLAG_GLOBAL_SYMBOLS | AST_MODFLAG_LOAD_ORDER, "Asterisk Calendar integration",
 	.support_level = AST_MODULE_SUPPORT_EXTENDED,

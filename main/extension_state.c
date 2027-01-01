@@ -1817,6 +1817,8 @@ static void extension_state_cleanup(void)
 		ao2_ref(extension_states, -1);
 	}
 	presence_state_sub = stasis_unsubscribe_and_join(presence_state_sub);
+	ao2_cleanup(extension_state_topic_all);
+	extension_state_topic_all = NULL;
 	STASIS_MESSAGE_TYPE_CLEANUP(ast_extension_state_update_message_type);
 	STASIS_MESSAGE_TYPE_CLEANUP(ast_extension_state_remove_message_type);
 }
