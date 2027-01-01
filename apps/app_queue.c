@@ -1899,6 +1899,7 @@ struct member {
 	time_t lastpause;                    /*!< When started the last pause */
 	time_t logintime;                    /*!< The time when started the login */
 	struct call_queue *lastqueue;        /*!< Last queue we received a call */
+	struct member *replacement;          /*!< The object that replaced this one in the queue on reload, if any */
 	unsigned int dead:1;                 /*!< Used to detect members deleted in realtime */
 	unsigned int delme:1;                /*!< Flag to delete entry on reload */
 	char rt_uniqueid[80];                /*!< Unique id of realtime member entry */
@@ -3071,6 +3072,7 @@ static void destroy_queue_member_cb(void *obj)
 	if (mem->state_id != -1) {
 		ast_extension_state_del(mem->state_id, extension_state_cb);
 	}
+	ao2_cleanup(mem->replacement);
 }
 
 /*! \brief allocate space for new queue member and set fields based on parameters passed */
@@ -6208,6 +6210,25 @@ static int wait_our_turn(struct queue_ent *qe, int ringing, enum queue_result *r
 }
 
 /*!
+ * \brief Get the object that now represents a member
+ *
+ * A reload replaces each static member with a new object, but a call keeps the
+ * object it started with. Follow the replacements to the one that carries the
+ * member's call and statistics.
+ *
+ * \note The queue must be locked. The returned object is kept alive by the
+ * caller's reference to \a member.
+ */
+static struct member *current_member(struct member *member)
+{
+	while (member->replacement) {
+		member = member->replacement;
+	}
+
+	return member;
+}
+
+/*!
  * \internal
  * \brief Account a completed call for a member in its own queue only.
  *
@@ -6233,6 +6254,7 @@ static int update_queue_local(struct call_queue *q, struct member *member,
 	 * we check when the call was bridged.
 	 */
 	ao2_lock(q);
+	member = current_member(member);
 	if (member->starttime != starttime) {
 		ao2_unlock(q);
 		return 0;
@@ -7329,6 +7351,7 @@ static int try_calling(struct queue_ent *qe, struct ast_flags opts, char **opt_a
 	struct queue_end_bridge *queue_end_bridge = NULL;
 	int callcompletedinsl;
 	time_t starttime;
+	struct member *answered_member;
 
 	memset(&bridge_config, 0, sizeof(bridge_config));
 	time(&now);
@@ -7514,7 +7537,7 @@ static int try_calling(struct queue_ent *qe, struct ast_flags opts, char **opt_a
 		recalc_holdtime(qe, (now - qe->start));
 		member = lpeer->member;
 		ao2_lock(qe->parent);
-		callcompletedinsl = member->callcompletedinsl = ((now - qe->start) <= qe->parent->servicelevel);
+		callcompletedinsl = ((now - qe->start) <= qe->parent->servicelevel);
 		ao2_unlock(qe->parent);
 		/* Increment the refcount for this member, since we're going to be using it for awhile in here. */
 		ao2_ref(member, 1);
@@ -7749,8 +7772,14 @@ static int try_calling(struct queue_ent *qe, struct ast_flags opts, char **opt_a
 		}
 
 		ao2_lock(qe->parent);
-		time(&member->starttime);
-		starttime = member->starttime;
+		/* A reload may have replaced the member since it was called. Record the
+		 * call on the object in the queue, but keep using the original for
+		 * events, so they all describe the member the same way.
+		 */
+		answered_member = current_member(member);
+		answered_member->callcompletedinsl = callcompletedinsl;
+		time(&answered_member->starttime);
+		starttime = answered_member->starttime;
 		ao2_unlock(qe->parent);
 		/* As a queue member may end up in multiple calls at once if a transfer occurs with
 		 * a Local channel in the mix we pass the current call information (starttime) to the
@@ -10095,6 +10124,13 @@ static void reload_single_member(const char *memberdata, struct call_queue *q)
 			/* Don't reset agent stats either */
 			newm->calls = cur->calls;
 			newm->lastcall = cur->lastcall;
+			newm->lastqueue = cur->lastqueue;
+			/* Carry over a call in progress. The call still references the old
+			 * object, so let it find this one.
+			 */
+			newm->starttime = cur->starttime;
+			newm->callcompletedinsl = cur->callcompletedinsl;
+			cur->replacement = ao2_bump(newm);
 
 			ao2_link(q->members, newm);
 			ao2_unlink(q->members, cur);
