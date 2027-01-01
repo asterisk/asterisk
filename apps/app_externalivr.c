@@ -426,8 +426,9 @@ static int app_exec(struct ast_channel *chan, const char *data)
 
 #define MAX_EIVR_APPLICATION_ARGS 32
 
+	/* One more slot than arguments, for the NULL that ends the list given to execv() */
 	AST_DECLARE_APP_ARGS(application_args,
-		AST_APP_ARG(cmd)[MAX_EIVR_APPLICATION_ARGS];
+		AST_APP_ARG(cmd)[MAX_EIVR_APPLICATION_ARGS + 1];
 	);
 
 	u->abort_current_sound = 0;
@@ -455,7 +456,8 @@ static int app_exec(struct ast_channel *chan, const char *data)
 		}
 	}
 
-	AST_STANDARD_APP_ARGS(application_args, eivr_args.application);
+	application_args.argc = ast_app_separate_args(eivr_args.application, ',',
+		application_args.argv, MAX_EIVR_APPLICATION_ARGS);
 	app_args = application_args.argv;
 
 	/* Put the application + the arguments in a , delimited list */
@@ -551,24 +553,17 @@ static int app_exec(struct ast_channel *chan, const char *data)
 			goto exit;
 		}
 
-		pid = ast_safe_fork(0);
-		if (pid < 0) {
-			ast_log(LOG_ERROR, "Failed to fork(): %s\n", strerror(errno));
-			goto exit;
+		{
+			/* The pipes on fds 0-2, the rest closed */
+			const char *const paths[] = { app_args[0], NULL };
+			int fds[] = { child_stdin[0], child_stdout[1], child_stderr[1] };
+
+			pid = ast_safe_spawn(paths, app_args, NULL, fds, ARRAY_LEN(fds), NULL,
+				AST_SPAWN_PRIO_IF_HIGH);
 		}
-
-		if (!pid) {
-			/* child process */
-			if (ast_opt_high_priority)
-				ast_set_priority(0);
-
-			dup2(child_stdin[0], STDIN_FILENO);
-			dup2(child_stdout[1], STDOUT_FILENO);
-			dup2(child_stderr[1], STDERR_FILENO);
-			ast_close_fds_above_n(STDERR_FILENO);
-			execv(app_args[0], app_args);
-			fprintf(stderr, "Failed to execute '%s': %s\n", app_args[0], strerror(errno));
-			_exit(1);
+		if (pid < 0) {
+			ast_log(LOG_ERROR, "Failed to execute '%s': %s\n", app_args[0], strerror(errno));
+			goto exit;
 		} else {
 			/* parent process */
 			close(child_stdin[0]);

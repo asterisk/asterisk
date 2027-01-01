@@ -1717,39 +1717,26 @@ static char *vm_check_password_shell(char *command, char *buf, size_t len)
 	if (pipe(fds)) {
 		snprintf(buf, len, "FAILURE: Pipe failed: %s", strerror(errno));
 	} else {
-		/* good to go*/
-		pid = ast_safe_fork(0);
+		AST_DECLARE_APP_ARGS(arg,
+			AST_APP_ARG(v)[21];
+		);
+		char *mycmd = ast_strdupa(command);
+		const char *paths[] = { NULL, NULL };
+		/* stdout to the pipe, stderr and the descriptors above it closed */
+		int child_fds[] = { -1, fds[1] };
 
+		/* At most 20 arguments, so that v[20] stays NULL and ends the list */
+		arg.argc = ast_app_separate_args(mycmd, ' ', arg.v, ARRAY_LEN(arg.v) - 1);
+		paths[0] = arg.v[0];
+
+		pid = ast_safe_spawn(paths, arg.v, NULL, child_fds, ARRAY_LEN(child_fds), NULL, 0);
+		close(fds[1]);
 		if (pid < 0) {
-			/* ok maybe not */
-			close(fds[0]);
-			close(fds[1]);
-			snprintf(buf, len, "FAILURE: Fork failed");
-		} else if (pid) {
-			/* parent */
-			close(fds[1]);
-			if (read(fds[0], buf, len) < 0) {
-				ast_log(LOG_WARNING, "read() failed: %s\n", strerror(errno));
-			}
-			close(fds[0]);
-		} else {
-			/*  child */
-			AST_DECLARE_APP_ARGS(arg,
-				AST_APP_ARG(v)[20];
-			);
-			char *mycmd = ast_strdupa(command);
-
-			close(fds[0]);
-			dup2(fds[1], STDOUT_FILENO);
-			close(fds[1]);
-			ast_close_fds_above_n(STDOUT_FILENO);
-
-			AST_NONSTANDARD_APP_ARGS(arg, mycmd, ' ');
-
-			execv(arg.v[0], arg.v);
-			printf("FAILURE: %s", strerror(errno));
-			_exit(0);
+			snprintf(buf, len, "FAILURE: %s", strerror(errno));
+		} else if (read(fds[0], buf, len) < 0) {
+			ast_log(LOG_WARNING, "read() failed: %s\n", strerror(errno));
 		}
+		close(fds[0]);
 	}
 	return buf;
 }

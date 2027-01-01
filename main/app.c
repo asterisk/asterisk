@@ -50,6 +50,7 @@
 #include <sys/capability.h>
 #endif /* HAVE_CAP */
 
+#include "asterisk/_private.h"
 #include "asterisk/paths.h"	/* use ast_config_AST_DATA_DIR */
 #include "asterisk/channel.h"
 #include "asterisk/pbx.h"
@@ -3205,6 +3206,23 @@ void ast_close_fds_above_n(int n)
 	closefrom(n + 1);
 }
 
+void ast_safe_fork_add_zombie(pid_t pid)
+{
+	struct zombie *cur = ast_calloc(1, sizeof(*cur));
+	if (cur) {
+		cur->pid = pid;
+		AST_LIST_LOCK(&zombies);
+		AST_LIST_INSERT_TAIL(&zombies, cur, list);
+		AST_LIST_UNLOCK(&zombies);
+		if (shaun_of_the_dead_thread == AST_PTHREADT_NULL) {
+			if (ast_pthread_create_background(&shaun_of_the_dead_thread, NULL, shaun_of_the_dead, NULL)) {
+				ast_log(LOG_ERROR, "Shaun of the Dead wants to kill zombies, but can't?!!\n");
+				shaun_of_the_dead_thread = AST_PTHREADT_NULL;
+			}
+		}
+	}
+}
+
 int ast_safe_fork(int stop_reaper)
 {
 	sigset_t signal_set, old_set;
@@ -3226,19 +3244,7 @@ int ast_safe_fork(int stop_reaper)
 		/* Fork failed or parent */
 		pthread_sigmask(SIG_SETMASK, &old_set, NULL);
 		if (!stop_reaper && pid > 0) {
-			struct zombie *cur = ast_calloc(1, sizeof(*cur));
-			if (cur) {
-				cur->pid = pid;
-				AST_LIST_LOCK(&zombies);
-				AST_LIST_INSERT_TAIL(&zombies, cur, list);
-				AST_LIST_UNLOCK(&zombies);
-				if (shaun_of_the_dead_thread == AST_PTHREADT_NULL) {
-					if (ast_pthread_create_background(&shaun_of_the_dead_thread, NULL, shaun_of_the_dead, NULL)) {
-						ast_log(LOG_ERROR, "Shaun of the Dead wants to kill zombies, but can't?!!\n");
-						shaun_of_the_dead_thread = AST_PTHREADT_NULL;
-					}
-				}
-			}
+			ast_safe_fork_add_zombie(pid);
 		}
 		return pid;
 	} else {

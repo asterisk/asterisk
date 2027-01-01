@@ -388,9 +388,9 @@ static int env_write(struct ast_channel *chan, const char *cmd, char *data,
 {
 	if (!ast_strlen_zero(data) && strncmp(data, "AST_", 4)) {
 		if (!ast_strlen_zero(value)) {
-			setenv(data, value, 1);
+			ast_setenv(data, value, 1);
 		} else {
-			unsetenv(data);
+			ast_unsetenv(data);
 		}
 	}
 

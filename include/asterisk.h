@@ -22,6 +22,24 @@
 #include "asterisk/compat.h"
 #include "asterisk/astmm.h"
 
+#if !defined(STANDALONE) && !defined(STANDALONE2) && !defined(STANDALONE_AEL) && !defined(AST_ENV_DIRECT)
+/*
+ * Changing the environment while another thread starts a program is not
+ * safe (see ast_safe_spawn()), so Asterisk code must use ast_setenv() and
+ * ast_unsetenv() from asterisk/app.h.  Like astmm.h for the allocators,
+ * this makes a direct call fail to compile.  <stdlib.h> has been included
+ * by compat.h above, so its declarations are not affected.
+ */
+#undef setenv
+#undef unsetenv
+#undef putenv
+#undef clearenv
+#define setenv(a, b, c) Do_not_use_setenv__use_ast_setenv->fail(a, b, c)
+#define unsetenv(a) Do_not_use_unsetenv__use_ast_unsetenv->fail(a)
+#define putenv(a) Do_not_use_putenv__use_ast_setenv->fail(a)
+#define clearenv() Do_not_use_clearenv->fail()
+#endif
+
 /* Default to allowing the umask or filesystem ACLs to determine actual file
  * creation permissions
  */
