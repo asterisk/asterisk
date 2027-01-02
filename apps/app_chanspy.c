@@ -1446,13 +1446,13 @@ static int extenspy_exec(struct ast_channel *chan, const char *data)
 
 	AST_STANDARD_APP_ARGS(args, parse);
 
+	exten = args.context;
 	if (!ast_strlen_zero(args.context) && (ptr = strchr(args.context, '@'))) {
-		exten = args.context;
 		*ptr++ = '\0';
 		args.context = ptr;
-	}
-	if (ast_strlen_zero(args.context))
+	} else {
 		args.context = ast_strdupa(ast_channel_context(chan));
+	}
 
 	if (args.options) {
 		char *opts[OPT_ARG_ARRAY_SIZE];
